@@ -7,6 +7,10 @@ import { fmtBytes } from "./format";
 export interface WeightsInfo {
   needs: boolean;
   path: string;
+  /** Changes after each completed disk probe. Consumers that cache model-file
+   *  inspection must include this generation: a repaired GGUF can keep the
+   *  same path while its verified contents change underneath that cache. */
+  probeRevision?: number;
   dl: {
     have: number;
     total: number;

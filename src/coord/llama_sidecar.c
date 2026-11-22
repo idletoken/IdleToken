@@ -1277,7 +1277,8 @@ static int llama_spawn(idletoken_llama *lc) {
  *
  * Contract and the reasoning: the header. Pure function of the string so
  * coord --selftest can drive both directions. */
-const char *idletoken_llama_budget_flag(const char *args, int mtp_enabled) {
+const char *idletoken_llama_budget_flag(const char *args, int mtp_enabled,
+                                        int candidate_mask_workspace_locked) {
     /* The closed set of flags that decide where tensors live. `-dev`/`-ts` are
      * upstream's short aliases for `--device`/`--tensor-split`; refusing the
      * long form alone would be a doorway, not a guard. */
@@ -1339,8 +1340,15 @@ const char *idletoken_llama_budget_flag(const char *args, int mtp_enabled) {
             if (!strncmp(tok, "--spec-draft-", 13)) return "--spec-draft-*";
             for (size_t i = 0; i < sizeof(placement) / sizeof(*placement); i++)
                 if (!strcmp(tok, placement[i])) return placement[i];
-            if (mtp_enabled) {
-                if (!strncmp(tok, "--spec-ngram-", 13)) return "--spec-ngram-*";
+            if (mtp_enabled && !strncmp(tok, "--spec-ngram-", 13))
+                return "--spec-ngram-*";
+            if (mtp_enabled || candidate_mask_workspace_locked) {
+                /* Both complete backend dry-runs are graph-profile-specific.
+                 * DeepSeek V4.1 adds an irreducible ctx*n_ubatch*F32 mask, but
+                 * slots, batch shape, KV types and offload settings also alter
+                 * the measured allocation. A private argument outside the
+                 * diagnostic allow-list must therefore fail closed even when
+                 * the candidate model has no active MTP draft. */
                 static const char *profile[] = {
                     "-c", "--ctx-size", "-np", "--parallel", "-b", "--batch-size",
                     "-ub", "--ubatch-size", "-ctk", "--cache-type-k", "-ctv",
@@ -1350,8 +1358,8 @@ const char *idletoken_llama_budget_flag(const char *args, int mtp_enabled) {
                 for (size_t i = 0; i < sizeof profile / sizeof *profile; i++)
                     if (!strcmp(tok, profile[i])) return profile[i];
                 /* New upstream options must not become unbudgeted model or
-                 * graph inputs by default. Private MTP diagnostics retain
-                 * explicit thread/log/metrics options only. */
+                 * graph inputs by default. Private diagnostics retain explicit
+                 * thread/log/metrics options only. */
                 if (tok[0] == '-' && (tok[1] == '-' ||
                         (tok[1] >= 'a' && tok[1] <= 'z') ||
                         (tok[1] >= 'A' && tok[1] <= 'Z'))) {
@@ -1365,7 +1373,7 @@ const char *idletoken_llama_budget_flag(const char *args, int mtp_enabled) {
                     int safe = 0;
                     for (size_t i = 0; i < sizeof diagnostics / sizeof *diagnostics; ++i)
                         if (!strcmp(tok, diagnostics[i])) safe = 1;
-                    if (!safe) return "an option outside the measured MTP diagnostic allow-list";
+                    if (!safe) return "an option outside the measured graph diagnostic allow-list";
                 }
             }
         }
@@ -1374,7 +1382,7 @@ const char *idletoken_llama_budget_flag(const char *args, int mtp_enabled) {
 }
 
 const char *idletoken_llama_placement_flag(const char *args) {
-    return idletoken_llama_budget_flag(args, 0);
+    return idletoken_llama_budget_flag(args, 0, 0);
 }
 
 /* --- monitor thread ------------------------------------------------------- */
@@ -1871,6 +1879,7 @@ idletoken_llama *idletoken_llama_start(const char *bin, const char *gguf,
                                        const char *grow_dir,
                                        const idletoken_llama_vision *vision,
                                        int mtp_enabled,
+                                       int candidate_mask_workspace_locked,
                                        const idletoken_llama_mtp_draft *draft,
                                        char *err, size_t err_cap) {
     /* A tower without a device is refused, never defaulted. The default would
@@ -2024,8 +2033,9 @@ idletoken_llama *idletoken_llama_start(const char *bin, const char *gguf,
          * Refuse rather than silently drop: a user who set the variable is
          * trying to do something, and a dropped flag would look like the engine
          * ignoring them for no reason. */
-        const char *hit = idletoken_llama_budget_flag(extra,
-                                                     strstr(lc->spec_type, "draft-mtp") != NULL);
+        const char *hit = idletoken_llama_budget_flag(
+            extra, strstr(lc->spec_type, "draft-mtp") != NULL,
+            candidate_mask_workspace_locked);
         if (hit) {
             /* The caller's buffer is small (256 B at the only call site) and
              * snprintf truncates silently, so the WHY goes to stderr, which has
@@ -2034,14 +2044,14 @@ idletoken_llama *idletoken_llama_start(const char *bin, const char *gguf,
              * cut off mid-word. */
             fprintf(stderr,
                     "coord: refusing IDLETOKEN_LLAMA_ARGS: it sets %s, which "
-                    "changes scheduler-owned placement or draft memory.\n"
+                    "changes scheduler-owned placement or measured graph/draft memory.\n"
                     "coord: layer 0 must stay local and every node must fit its "
                     "admitted weights, context and workspace. Setting %s after "
                     "the planned arguments would invalidate that admission.\n", hit, hit);
             if (err && err_cap)
                 snprintf(err, err_cap,
                          "IDLETOKEN_LLAMA_ARGS sets %s, which overrides planned "
-                         "placement or draft memory. Remove it; use "
+                         "placement or measured graph/draft memory. Remove it; use "
                          "IDLETOKEN_SPEC_TYPE for admitted drafting diagnostics.", hit);
             free(lc);
             return NULL;

@@ -2,6 +2,7 @@
  * Cursor logic mirrors weights.c's embedded parser (kept private there);
  * consolidation of the two is deliberate future cleanup, not a behavior gap. */
 #include "idletoken_gguf.h"
+#include "idletoken_gguf_geom.h"
 #include "idletoken_sha256.h"
 
 #include <stdio.h>
@@ -185,6 +186,32 @@ int idletoken_gguf_tensor_find(const idletoken_gguf_meta *m, const char *name,
     for (uint64_t i = 0; i < m->n_tensors; i++)
         if (!strcmp(m->tensors[i].name, name)) { *out = m->tensors[i]; return 0; }
     return -1;
+}
+
+int idletoken_gguf_tensor_nbytes(const idletoken_gguf_tensor *tensor,
+                                uint64_t *out) {
+    if (!tensor || !out || tensor->ndim == 0 || tensor->ndim > 4 ||
+        tensor->type >= IDLETOKEN_GGUF_GEOM_N ||
+        IDLETOKEN_GGUF_GEOM[tensor->type].be == 0 ||
+        IDLETOKEN_GGUF_GEOM[tensor->type].bb == 0)
+        return -1;
+
+    const uint64_t block_elems = IDLETOKEN_GGUF_GEOM[tensor->type].be;
+    const uint64_t block_bytes = IDLETOKEN_GGUF_GEOM[tensor->type].bb;
+    if (tensor->dims[0] == 0 || tensor->dims[0] % block_elems != 0)
+        return -1;
+
+    uint64_t bytes = tensor->dims[0] / block_elems;
+    if (bytes > UINT64_MAX / block_bytes) return -1;
+    bytes *= block_bytes;
+    for (uint32_t i = 1; i < tensor->ndim; ++i) {
+        if (tensor->dims[i] == 0 || bytes > UINT64_MAX / tensor->dims[i])
+            return -1;
+        bytes *= tensor->dims[i];
+    }
+    if (bytes == 0) return -1;
+    *out = bytes;
+    return 0;
 }
 
 uint64_t idletoken_gguf_data_offset(const idletoken_gguf_meta *m) {

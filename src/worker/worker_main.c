@@ -1926,13 +1926,37 @@ int main(int argc, char **argv) {
             fprintf(stderr, "idletoken-worker: exact expert layout unavailable: %s\n",
                     source[0] ? source : layout_gguf);
         }
+        char engram_digest[IDLETOKEN_ENGRAM_DIGEST_CAP] = "";
+        if (size.engram_table_payload_bytes_complete) {
+            char digest_why[256] = "";
+            if (idletoken_engram_table_digest(
+                    &size, engram_digest,
+                    digest_why, sizeof digest_why) != 0) {
+                fprintf(stderr, "idletoken-worker: exact Engram inventory "
+                                "could not be hashed: %s\n",
+                        digest_why[0] ? digest_why : "inconsistent table metadata");
+                return 1;
+            }
+        }
         printf("{\"total_bytes\":%llu,\"expert_bytes_total\":%llu,"
                "\"n_expert\":%u,\"n_expert_used\":%u,"
-               "\"expert_bytes_complete\":%s}\n",
+               "\"expert_bytes_complete\":%s,"
+               "\"engram_table_bytes_total\":%llu,"
+               "\"engram_table_payload_bytes_total\":%llu,"
+               "\"engram_table_bytes_complete\":%s,"
+               "\"engram_table_payload_bytes_complete\":%s,"
+               "\"engram_table_bytes_estimated\":%s,"
+               "\"engram_table_digest\":\"%s\"}\n",
                (unsigned long long)size.total_bytes,
                (unsigned long long)size.expert_bytes_total,
                size.n_expert, size.n_expert_used,
-               size.expert_bytes_complete ? "true" : "false");
+               size.expert_bytes_complete ? "true" : "false",
+               (unsigned long long)size.engram_table_bytes_total,
+               (unsigned long long)size.engram_table_payload_bytes_total,
+               size.engram_table_bytes_complete ? "true" : "false",
+               size.engram_table_payload_bytes_complete ? "true" : "false",
+               size.engram_table_bytes_estimated ? "true" : "false",
+               engram_digest);
         return 0;
     }
 
@@ -2036,19 +2060,27 @@ int main(int argc, char **argv) {
             fprintf(stderr, "idletoken-worker: planner rejected the inputs\n");
             return 1;
         }
-        uint64_t budget_gpu = 0, budget_ram = 0;
-        if (idletoken_plan_llamacpp_requirement_envelope(
+        idletoken_llama_requirement_envelope budget;
+        if (idletoken_plan_llamacpp_requirement_envelope_components(
                 &size, nodes, n, 0, ctx, n > 1,
-                &budget_gpu, &budget_ram) != 0) {
+                &budget) != 0) {
             fprintf(stderr, "idletoken-worker: could not build the monotone "
                             "resource budget envelope\n");
             return 1;
         }
         printf("{\"kind\":%d,\"mode\":%d,\"hybrid\":%s,\"n_cpu_moe\":%u,"
                "\"gpu_need\":%llu,\"ram_need\":%llu,"
+               "\"engram_table_bytes\":%llu,\"engram_host_ram_bytes\":%llu,"
+               "\"engram_table_local\":%s,\"engram_table_host\":%s,"
                "\"budget_gpu_need\":%llu,\"budget_ram_need\":%llu,"
+               "\"budget_owner_expert_ram_need\":%llu,"
+               "\"budget_coordinator_host_ram_need\":%llu,"
+               "\"requirements_complete\":%s,"
                "\"n_nodes\":%d,"
-               "\"expert_layout_exact\":%s,\"estimated\":%s,\"nodes\":[",
+               "\"expert_layout_exact\":%s,"
+               "\"engram_table_bytes_complete\":%s,"
+               "\"engram_table_bytes_estimated\":%s,"
+               "\"estimated\":%s,\"nodes\":[",
                /* `expert_layout_exact` already tells the caller whether the
                 * expert split was read from the file or spread from the
                 * manifest; plan.estimated is the same fact carried on the plan
@@ -2058,10 +2090,20 @@ int main(int argc, char **argv) {
                plan.n_cpu_moe,
                (unsigned long long)plan.gpu_need_bytes,
                (unsigned long long)plan.ram_need_bytes,
-               (unsigned long long)budget_gpu,
-               (unsigned long long)budget_ram,
+               (unsigned long long)plan.engram_table_bytes,
+               (unsigned long long)plan.engram_host_ram_bytes,
+               plan.engram_table_local ? "true" : "false",
+               plan.engram_table_host ? "true" : "false",
+               (unsigned long long)budget.gpu_need_bytes,
+               (unsigned long long)budget.ram_need_bytes,
+               (unsigned long long)budget.owner_expert_ram_bytes,
+               (unsigned long long)budget.coordinator_host_ram_bytes,
+               plan.requirements_complete && budget.requirements_complete
+                   ? "true" : "false",
                plan.kind == IDLETOKEN_LLPLAN_CLUSTER ? plan.n_nodes : 1,
                size.expert_bytes_complete ? "true" : "false",
+               size.engram_table_bytes_complete ? "true" : "false",
+               size.engram_table_bytes_estimated ? "true" : "false",
                plan.estimated ? "true" : "false");
         if (plan.kind == IDLETOKEN_LLPLAN_CLUSTER) {
             for (int i = 0; i < plan.n_nodes; i++)
@@ -2071,7 +2113,8 @@ int main(int argc, char **argv) {
                        nodes[plan.order[i]].label,
                        (unsigned long long)plan.gpu_need_bytes_per_node[i],
                        (unsigned long long)(plan.cpu_moe_bytes_per_node[i] +
-                           (i == 0 ? plan.mtp_host_ram_bytes : 0)),
+                           (i == 0 ? plan.mtp_host_ram_bytes +
+                               plan.engram_host_ram_bytes : 0)),
                        (unsigned long long)nodes[plan.order[i]].vram_usable);
         } else if (plan.kind == IDLETOKEN_LLPLAN_SINGLE) {
             printf("{\"index\":%d,\"label\":\"%s\",\"gpu\":%llu,\"ram\":%llu,"

@@ -19,9 +19,10 @@
 typedef enum {
     IDLETOKEN_MODE_REFUSE   = 0,
     IDLETOKEN_MODE_GPU_ONLY = 1,   /* value matches the ASSIGN_PLAN mode byte */
-    /* llama.cpp MoE-only host offload. In a cluster, each spilled expert
-     * tensor stays in RAM on the same node that owns its complete layer and
-     * is copied only to that node's GPU; expert bytes never cross the LAN. */
+    /* Locality-preserving host placement. Routed experts stay in RAM on the
+     * same node that owns their complete layer; DeepSeek V4.1 sparse Engram
+     * lookup tables stay in coordinator RAM. Neither weight family crosses
+     * the LAN and every byte is admitted against its physical owner. */
     IDLETOKEN_MODE_HYBRID   = 2,
 } idletoken_mode;
 
@@ -283,6 +284,23 @@ typedef struct {
      * Bias/scales are excluded. No quantization-specific size table is used. */
     uint64_t expert_pool_slot_bytes_per_layer[IDLETOKEN_LLPLAN_MAX_LAYERS];
     uint64_t expert_pool_max_tensor_per_layer[IDLETOKEN_LLPLAN_MAX_LAYERS];
+    /* DeepSeek V4.1 sparse Engram lookup tables. Only
+     * blk.*.engram_embd.weight belongs here; its small Q/K/WKV projections
+     * stay with the complete layer on its owner GPU. The exact path reads
+     * padded spans from every GGUF shard. A manifest preview carries the same
+     * measured per-layer buckets but is marked estimated and may never launch. */
+    uint64_t engram_table_bytes_per_layer[IDLETOKEN_LLPLAN_MAX_LAYERS];
+    uint64_t engram_table_bytes_total;
+    uint8_t  engram_table_bytes_complete;
+    uint8_t  engram_table_bytes_estimated;
+    /* Runtime tensor payloads for the same exact tables, computed with the
+     * pinned engine's ggml_nbytes geometry. These are kept separate because
+     * the conservative padded spans above remain the capacity/admission
+     * truth, while managed-engine agreement hashes logical payload bytes.
+     * Manifest previews never populate this exact-only contract. */
+    uint64_t engram_table_payload_bytes_per_layer[IDLETOKEN_LLPLAN_MAX_LAYERS];
+    uint64_t engram_table_payload_bytes_total;
+    uint8_t  engram_table_payload_bytes_complete;
     /* Exact padded GGUF spans for ALL tensors in each block. Hybrid's owner
      * budget must not average differently quantized blocks. Shared tensors,
      * headers and file padding are charged conservatively to the coordinator;
@@ -329,6 +347,11 @@ typedef struct {
     uint64_t compute_bytes_128k_metal;
     uint64_t compute_bytes_256k_metal;
     uint64_t compute_bytes_1m_metal;
+    /* Architecture-derived lower bounds for the measured totals above. They
+     * are validators, not additive reserves; see idletoken_model_spec. */
+    uint64_t candidate_mask_workspace_floor_128k;
+    uint64_t candidate_mask_workspace_floor_256k;
+    uint64_t candidate_mask_workspace_floor_1m;
     /* Which IDLETOKEN_KV_TIER_* the four values above were taken from, i.e.
      * the cache dtype the engine will be launched with. Diagnostic: the budget
      * is already reduced. Kept so a log line can state the configuration it
@@ -458,7 +481,13 @@ uint64_t idletoken_llama_working_set(const idletoken_llm_model_size *model);
 
 typedef struct {
     idletoken_llplan_kind kind;
-    idletoken_mode mode;       /* GPU_ONLY, or locality-preserving MoE HYBRID */
+    idletoken_mode mode;       /* GPU_ONLY, or locality-preserving HYBRID */
+    /* True only when every term needed to interpret the numeric requirement
+     * fields below is measured and structurally complete.  A REFUSE caused by
+     * a missing/stale graph-workspace measurement deliberately leaves this
+     * false: gpu_need_bytes == 0 in that outcome is "unknown", not a free or
+     * zero-byte requirement.  Consumers must use this bit, never parse why. */
+    uint8_t requirements_complete;
     /* This plan used an ESTIMATED expert layout (see expert_bytes_estimated):
      * good enough to show on the resource card before the weights exist, not
      * good enough to start an engine on. The coordinator refuses it. */
@@ -504,6 +533,15 @@ typedef struct {
     /* Coordinator-local MTP Host workspace using discrete system RAM. It is
      * included in ram_need_bytes but never in expert spill/cache controls. */
     uint64_t mtp_host_ram_bytes;
+    /* DeepSeek V4.1's sparse lookup tables are prompt-derived and therefore
+     * never follow blk.1/blk.14 to a remote owner. GPU_ONLY pins them to the
+     * coordinator's local device. If that placement cannot fit, automatic
+     * HYBRID may put the complete, byte-accounted tables in this
+     * coordinator's RAM; mmap/page cache/another node's RAM never count. */
+    uint64_t engram_table_bytes;
+    uint64_t engram_host_ram_bytes;
+    uint8_t  engram_table_local;
+    uint8_t  engram_table_host;
 
     /* CLUSTER + HYBRID. Node i owns [layer_lo[i], layer_hi[i]); its routed
      * expert tensors for [layer_lo[i], cpu_moe_layer_hi[i]) live in that same
@@ -607,6 +645,40 @@ int idletoken_plan_llamacpp_requirement_envelope(
                             int force_cluster,
                             uint64_t *gpu_need_out,
                             uint64_t *ram_need_out);
+
+/* Component-wise form of the display-only reservation envelope above.
+ *
+ * System RAM is not one interchangeable pool:
+ *
+ *   - owner_expert_ram_bytes is routed-expert storage, admitted against each
+ *     layer owner's page-lock-capped expert pool;
+ *   - coordinator_host_ram_bytes is ordinary physical RAM used only on the
+ *     coordinator by MTP Host workspace plus a Host-placed Engram table.
+ *
+ * Each component is independently maximized across all product contexts up
+ * to ctx_size.  In particular, coordinator_host_ram_bytes is max(MTP Host +
+ * Engram Host) at one context, not the sum of two independently selected
+ * maxima.  ram_need_bytes retains the legacy max(total RAM at one context)
+ * answer for existing callers; it must not be split by subtracting a component
+ * from a different context. */
+typedef struct {
+    uint64_t gpu_need_bytes;
+    uint64_t ram_need_bytes;
+    uint64_t owner_expert_ram_bytes;
+    uint64_t coordinator_host_ram_bytes;
+    /* All component maxima above are meaningful.  False when any product tier
+     * included in this envelope refused before a complete requirement could
+     * be formed (for example a missing or sub-floor candidate-mask workspace
+     * profile).  The retained numeric fields are diagnostics only then. */
+    uint8_t requirements_complete;
+} idletoken_llama_requirement_envelope;
+
+int idletoken_plan_llamacpp_requirement_envelope_components(
+                            const idletoken_llm_model_size *model,
+                            const idletoken_node_mem *nodes, int n,
+                            int coordinator, uint32_t ctx_size,
+                            int force_cluster,
+                            idletoken_llama_requirement_envelope *out);
 
 /* Largest context that fits `usable` bytes next to the weights + fixed
  * overhead, capped at ctx_want. Returns the granted context (a multiple of

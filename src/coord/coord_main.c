@@ -2061,6 +2061,22 @@ static int origin_is_platform(idletoken_origin o) {
 static void engine_integrity_check(const char *bin);
 static int cluster_moe_args_selftest(void);
 
+/* The active engine cannot yet honor the planner's coordinator-local Engram
+ * placement. Keep one refusal oracle shared by both launch paths so a future
+ * promotion has exactly one fail-closed boundary to replace with a verified
+ * managed-engine capability check. */
+static int coord_unmanaged_engram_refusal(const idletoken_llama_plan *plan) {
+    if (!plan || plan->engram_table_bytes == 0) return 0;
+    fprintf(stderr, "idletoken-coord: refuse: this model has %.2f GiB of "
+                    "sparse Engram lookup tables, but the pinned engine "
+                    "does not yet expose the verified coordinator-local "
+                    "GPU/RAM placement contract. Starting anyway could "
+                    "send prompt-derived lookup state to an RPC worker or "
+                    "exceed the admitted memory plan.\n",
+            (double)plan->engram_table_bytes / 1073741824.0);
+    return 3;
+}
+
 /* --selftest: unit tests for the two blocks of pure logic above (no GGUF or
  * engine dependency), runnable on a Mac as well as on real hardware. */
 static int msg_collect_cb(void *ud, const char *role, const char *content) {
@@ -2179,6 +2195,17 @@ static int coord_selftest(void) {
     } while (0)
 
     {
+        idletoken_llama_plan no_engram;
+        idletoken_llama_plan has_engram;
+        memset(&no_engram, 0, sizeof no_engram);
+        memset(&has_engram, 0, sizeof has_engram);
+        has_engram.engram_table_bytes = 1;
+        ST(coord_unmanaged_engram_refusal(&no_engram) == 0 &&
+           coord_unmanaged_engram_refusal(&has_engram) == 3,
+           "unmanaged Engram launch refuses while ordinary plans continue");
+    }
+
+    {
         char spec[32], error[256];
         ST(idletoken_llama_spec_type(1, NULL, spec, error, sizeof error) == 0 &&
            !strcmp(spec, "ngram-mod,draft-mtp"), "MTP-capable default includes MTP");
@@ -2195,27 +2222,46 @@ static int coord_selftest(void) {
         ST(idletoken_llama_spec_type(1, "ngram-mod --device RPC0", spec, error,
                                      sizeof error) < 0,
            "speculation override rejects argument injection");
-        ST(idletoken_llama_budget_flag("-np 2", 1) != NULL &&
-           idletoken_llama_budget_flag("--ctx_size=4096", 1) != NULL &&
-           idletoken_llama_budget_flag("--ubatch-size 4096", 1) != NULL &&
-           idletoken_llama_budget_flag("--spec-ngram-mod-n-max 512", 1) != NULL,
+        ST(idletoken_llama_budget_flag("-np 2", 1, 0) != NULL &&
+           idletoken_llama_budget_flag("--ctx_size=4096", 1, 0) != NULL &&
+           idletoken_llama_budget_flag("--ubatch-size 4096", 1, 0) != NULL &&
+           idletoken_llama_budget_flag("--spec-ngram-mod-n-max 512", 1, 0) != NULL,
            "MTP launch cannot override measured context, slots or workspace");
-        ST(idletoken_llama_budget_flag("--threads 4", 1) == NULL,
+        ST(idletoken_llama_budget_flag("--threads 4", 1, 0) == NULL,
            "MTP budget guard still permits CPU thread tuning");
-        ST(idletoken_llama_budget_flag("\"--spec-draft-n-max\" 32", 1) != NULL &&
-           idletoken_llama_budget_flag("--spec-\"draft\"-model evil.gguf", 1) != NULL &&
-           idletoken_llama_budget_flag("\"--spec_draft_n_max\"=32", 1) != NULL &&
-           idletoken_llama_budget_flag("\\\"--spec-draft-model\\\" evil.gguf", 1) != NULL &&
-           idletoken_llama_budget_flag("\"-np\" 32", 1) != NULL,
+        ST(idletoken_llama_budget_flag("\"--spec-draft-n-max\" 32", 1, 0) != NULL &&
+           idletoken_llama_budget_flag("--spec-\"draft\"-model evil.gguf", 1, 0) != NULL &&
+           idletoken_llama_budget_flag("\"--spec_draft_n_max\"=32", 1, 0) != NULL &&
+           idletoken_llama_budget_flag("\\\"--spec-draft-model\\\" evil.gguf", 1, 0) != NULL &&
+           idletoken_llama_budget_flag("\"-np\" 32", 1, 0) != NULL,
            "Windows quoted and escaped flags cannot replace admitted MTP inputs");
         char padded_flag[256];
         memset(padded_flag, '"', 100);
         snprintf(padded_flag + 100, sizeof padded_flag - 100, "--spec-draft-n-max 32");
-        ST(idletoken_llama_budget_flag(padded_flag, 1) != NULL,
+        ST(idletoken_llama_budget_flag(padded_flag, 1, 0) != NULL,
            "quote padding cannot exceed the protected flag scan buffer");
-        ST(idletoken_llama_budget_flag("--threads \"4\" --log-file \"C:\\safe path\\log.txt\" --metrics", 1) == NULL &&
-           idletoken_llama_budget_flag("-t 4 --new-unmeasured-allocation 1", 1) != NULL,
+        ST(idletoken_llama_budget_flag("--threads \"4\" --log-file \"C:\\safe path\\log.txt\" --metrics", 1, 0) == NULL &&
+           idletoken_llama_budget_flag("-t 4 --new-unmeasured-allocation 1", 1, 0) != NULL,
            "MTP diagnostics allow-list keeps benign quoted values and rejects unknown options");
+        ST(idletoken_llama_budget_flag("-c 1048576", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("--ctx-size=1048576", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("\"--ctx_size\" 1048576", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("-ub 256", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("--ubatch-size=256", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("\"--ubatch_size\" 256", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("-np 2", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("--batch-size 1024", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("--cache-type-k q8_0", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("--flash-attn off", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("--no-kv-offload", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("--swa-full", 0, 1) != NULL &&
+           idletoken_llama_budget_flag("--future-graph-allocation 1", 0, 1) != NULL,
+           "candidate-mask workspace floor locks the measured graph profile without MTP");
+        ST(idletoken_llama_budget_flag("-c 4096 -np 2 -b 1024 -ub 256 --cache-type-k q8_0 --flash-attn off", 0, 0) == NULL &&
+           idletoken_llama_budget_flag("--future-graph-allocation 1", 0, 0) == NULL,
+           "ordinary non-MTP models retain private graph tuning");
+        ST(idletoken_llama_budget_flag("--threads 4 --metrics --log-file candidate.log", 0, 1) == NULL,
+           "candidate-mask diagnostics retain the measured safe allow-list");
         ST(!idletoken_llama_env_keep("LLAMA_ARG_SPEC_DRAFT_CPU_MOE=1") &&
            !idletoken_llama_env_keep("llama_arg_spec_draft_model=evil.gguf") &&
            !idletoken_llama_env_keep("LLAMA_ARG_SPEC_TYPE=draft-simple") &&
@@ -4150,10 +4196,11 @@ static void sb_cstr(llama_sb *b, const char *s) { sb_put(b, s, strlen(s)); }
 #define IDLETOKEN_REASONING_MIN_MAX_TOKENS 64
 
 /* Upstream body for the OpenAI face: the client's JSON passed through (so
- * sampling parameters survive), with three keys injected at the FRONT of the
- * object — a later duplicate key wins in the engine's parser, so the client's
- * own values still take precedence: stream_options.include_usage so the final
- * SSE chunk carries usage, a default max_tokens when the client sent none
+ * sampling parameters survive), with coordinator defaults injected at the
+ * FRONT of the object — a later duplicate key wins in the engine's parser, so
+ * the client's own values still take precedence: stream_options.include_usage
+ * so the final SSE chunk carries usage and return_progress so prompt prefill
+ * is observable, a default max_tokens when the client sent none
  * (--max-decode, the same default the cluster path applies), and the thinking
  * budget above.
  * `force_nonstream` appends "stream":false at the END of the object (the
@@ -4174,8 +4221,17 @@ static char *llama_openai_upstream_body(const char *body, size_t len,
     llama_sb b = {0};
     sb_cstr(&b, "{");
     if (!empty_obj) {   /* injecting into `{}` would leave a trailing comma */
-        if (want_stream)
+        /* Anthropic requests are translated to an OpenAI body before this
+         * helper runs, so the caller deliberately passes want_stream=0 on
+         * that second pass. Inspect the translated body as well; otherwise
+         * local Anthropic streams never ask llama.cpp for prompt_progress and
+         * sit silent through the whole prefill. */
+        const int stream_req = want_stream ||
+            extract_bool_field(body, len, "stream", 0);
+        if (stream_req) {
             sb_cstr(&b, "\"stream_options\":{\"include_usage\":true},");
+            sb_cstr(&b, "\"return_progress\":true,");
+        }
         const int mt_req = extract_int_field(body, len, "max_tokens", -1);
         if (g_max_decode > 0 && mt_req < 0) {
             char mt[48];
@@ -4979,6 +5035,25 @@ static void llama_chat_stream(int conn_fd, int is_anthropic,
                          * shape as the non-stream body. */
                         int cv = llama_cached_prompt_tokens(d, dlen);
                         if (cv >= 0) cached = cv;
+                    }
+                    /* llama.cpp's native progress field is deliberately
+                     * translated into our protocol's SSE comment. Comments
+                     * are invisible to OpenAI/Anthropic clients, while the
+                     * desktop client can show both a live prefill fraction
+                     * and the exact KV prefix reused. */
+                    const char *pp = json_value_pos(d, dlen, "prompt_progress");
+                    long pp_len = pp ? idletoken_json_value_len(pp, d + dlen) : 0;
+                    if (pp && pp_len > 0 && *pp == '{') {
+                        int total = extract_int_field(pp, (size_t)pp_len,
+                                                      "total", -1);
+                        int cache = extract_int_field(pp, (size_t)pp_len,
+                                                      "cache", 0);
+                        int processed = extract_int_field(pp, (size_t)pp_len,
+                                                          "processed", -1);
+                        if (total > 0 && processed >= 0 && processed <= total) {
+                            sse_prefill_tick(&s, processed, total,
+                                             cache >= 0 ? cache : 0);
+                        }
                     }
                 }
             }
@@ -7980,6 +8055,10 @@ static int run_llamacpp_mode(const char *llama_bin, const char *llama_gguf,
     }
 
     idletoken_llama_mtp_draft draft = {g_mtp_draft_path, coord_local_device_name()};
+    const int candidate_mask_workspace_locked = g_model &&
+        (g_model->candidate_mask_workspace_floor_128k ||
+         g_model->candidate_mask_workspace_floor_256k ||
+         g_model->candidate_mask_workspace_floor_1m);
     char err[256] = "";
     g_llama = idletoken_llama_start(llama_bin, llama_gguf, llama_port,
                                     engine_sock, ctx_size, yarn_orig,
@@ -7988,6 +8067,7 @@ static int run_llamacpp_mode(const char *llama_bin, const char *llama_gguf,
                                     ngl_arg, cluster_args, log_path, g_shared_mode,
                                     NULL,
                                     vision_arg, mtp_enabled,
+                                    candidate_mask_workspace_locked,
                                     g_mtp_draft_path[0] ? &draft : NULL,
                                     err, sizeof(err));
     if (!g_llama) {
@@ -8433,7 +8513,7 @@ static int run_llamacpp_tokenizer_mode(const char *llama_bin,
         "--vocab-only --no-warmup --cache-ram 0",
         log_path,
         1, /* lock engine arguments and disable the prompt-revealing /slots */
-        NULL, NULL, 0, NULL, err, sizeof(err));
+        NULL, NULL, 0, 0, NULL, err, sizeof(err));
     if (!g_llama) {
         g_tokenizer_only_mode = 0;
         fprintf(stderr,
@@ -8987,7 +9067,7 @@ static int cluster_moe_args_selftest(void) {
         bad += idletoken_llama_moe_cache_target_experts(&route_dominates) != 12;
         if (!bad && !coord_moe_pool_covers_active(8, 10) &&
             coord_moe_pool_covers_active(6, 6)) {
-            fprintf(stderr, "selftest PASS MoE execution floor and metadata-derived reuse target follow expert counts\n");
+            fprintf(stderr, "selftest PASS MoE pool floor follows top-4/6/8/10 model metadata; execution floor and metadata-derived reuse target follow expert counts\n");
         } else {
             fprintf(stderr, "selftest FAIL MoE cache widths used a model-independent threshold\n");
             fails++;
@@ -9577,16 +9657,20 @@ static int run_llamacpp_cluster_mode(
         close(lfd);
         return 3;
     }
-    /* An estimated expert layout is for the client's resource card, never for
-     * a launch: the per-layer split is spread from a manifest total, so a plan
-     * built on it can place a block's experts where the file does not have
-     * them. Weights are an admission precondition, so this should be
-     * unreachable — which is exactly why it is checked rather than assumed. */
+    /* An estimated sparse layout is for the client's resource card, never for
+     * a launch: expert prefixes and Engram table placement both require the
+     * exact tensor directory. Weights are an admission precondition, so this
+     * should be unreachable — which is exactly why it is checked. */
     if (lplan.estimated) {
         fprintf(stderr, "idletoken-coord: refusing to start on an ESTIMATED "
-                        "expert layout — the GGUF was not readable, so the "
-                        "Hybrid split would be guessed. Verify the model "
-                        "download and start again.\n");
+                        "sparse tensor layout — the GGUF was not readable, so "
+                        "the Hybrid placement would be guessed. Verify the "
+                        "model download and start again.\n");
+        for (int i = 0; i < n; i++) close(ws[i].fd);
+        close(lfd);
+        return 3;
+    }
+    if (coord_unmanaged_engram_refusal(&lplan) != 0) { /* ENGRAM_LAUNCH_GUARD */
         for (int i = 0; i < n; i++) close(ws[i].fd);
         close(lfd);
         return 3;
@@ -10854,10 +10938,13 @@ int main(int argc, char **argv) {
             }
             if (lplan.estimated) {   /* see the cluster path for why */
                 fprintf(stderr, "idletoken-coord: refusing to start on an "
-                                "ESTIMATED expert layout — the GGUF was not "
-                                "readable, so the Hybrid split would be "
-                                "guessed. Verify the model download and start "
-                                "again.\n");
+                                "ESTIMATED sparse tensor layout — the GGUF was "
+                                "not readable, so the Hybrid placement would "
+                                "be guessed. Verify the model download and "
+                                "start again.\n");
+                return 3;
+            }
+            if (coord_unmanaged_engram_refusal(&lplan) != 0) { /* ENGRAM_LAUNCH_GUARD */
                 return 3;
             }
             fprintf(stderr, "coord: scheduler: %s\n", lplan.why);

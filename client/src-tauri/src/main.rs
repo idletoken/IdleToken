@@ -676,6 +676,8 @@ fn api_chat_cancel(id: String) -> bool {
 ///   { id, kind: "reasoning", text }  per thinking_delta (the model's scratchpad,
 ///                                    a separate channel — never the reply text)
 ///   { id, kind: "progress", done, total, reused }  per prefill tick
+///   { id, kind: "usage", promptTokens, cachedTokens, cacheHit }  once on the
+///                                    terminal usage frame
 ///   { id, kind: "done" }         on message_stop / socket close
 ///   { id, kind: "error", message } on any failure
 /// Rust-side for the same reason as `api_chat` (no CORS on the engine).
@@ -743,6 +745,15 @@ async fn api_chat_stream(
                                         "total": total, "reused": reused }),
                 );
             },
+            &mut |prompt_tokens, cached_tokens, cache_hit| {
+                let _ = app.emit(
+                    "api-chat",
+                    serde_json::json!({ "id": id, "kind": "usage",
+                                        "promptTokens": prompt_tokens,
+                                        "cachedTokens": cached_tokens,
+                                        "cacheHit": cache_hit }),
+                );
+            },
         );
         // Every id is fresh, so without this the registry grows for the life of
         // the process and holds a flag nobody can ever reach again.
@@ -786,6 +797,7 @@ fn stream_chat_inner(
     on_delta: &mut dyn FnMut(&str),
     on_reasoning: &mut dyn FnMut(&str),
     on_progress: &mut dyn FnMut(u32, u32, u32),
+    on_usage: &mut dyn FnMut(u32, u32, bool),
 ) -> Result<(), String> {
     use std::io::{Read, Write};
     let host_port = base_url
@@ -840,6 +852,14 @@ fn stream_chat_inner(
     let mut chunk = [0u8; 4096];
     // Consecutive silence, summed over the short read slices. Reset by any byte.
     let mut silent_s: u64 = 0;
+    // The Anthropic stream puts prompt_tokens in message_start and the cache
+    // verdict in message_delta; OpenAI-compatible streams carry all of them in
+    // the final usage chunk. Keep the pieces until the protocol terminator so
+    // the UI gets one coherent usage event instead of seeing a false miss
+    // between the two frames.
+    let mut usage_prompt_tokens: Option<u32> = None;
+    let mut usage_cached_tokens: Option<u32> = None;
+    let mut usage_cache_hit = false;
     loop {
         // Checked before every read AND after every frame below: deltas arrive
         // every few milliseconds while generating, so a stop lands almost at
@@ -950,6 +970,35 @@ fn stream_chat_inner(
                 let Ok(v) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+                if v["type"] == "message_start" {
+                    if let Some(n) = v["message"]["usage"]["input_tokens"].as_u64() {
+                        usage_prompt_tokens = Some(n.min(u32::MAX as u64) as u32);
+                    }
+                }
+                // OpenAI usage is nested under `usage`; our Anthropic adapter
+                // carries the same prompt count in message_start and puts the
+                // cache verdict on the terminal message_delta. Accept both
+                // shapes because the client is also used against older/mock
+                // coordinators during development.
+                if let Some(u) = v.get("usage") {
+                    if let Some(n) = u["prompt_tokens"].as_u64()
+                        .or_else(|| u["input_tokens"].as_u64())
+                    {
+                        usage_prompt_tokens = Some(n.min(u32::MAX as u64) as u32);
+                    }
+                    if let Some(n) = u["prompt_tokens_details"]["cached_tokens"]
+                        .as_u64()
+                        .or_else(|| u["cached_tokens"].as_u64())
+                    {
+                        usage_cached_tokens = Some(n.min(u32::MAX as u64) as u32);
+                    }
+                }
+                if let Some(n) = v["cached_tokens"].as_u64() {
+                    usage_cached_tokens = Some(n.min(u32::MAX as u64) as u32);
+                }
+                if let Some(hit) = v["cache_hit"].as_bool() {
+                    usage_cache_hit = hit;
+                }
                 // Anthropic's terminator. END ON THE PROTOCOL, NOT ON THE
                 // SOCKET: this loop used to exit only on EOF, so if the server
                 // held the connection open after the last frame — which is
@@ -990,8 +1039,22 @@ fn stream_chat_inner(
             }
         }
         if stream_ended {
+            if usage_prompt_tokens.is_some() || usage_cached_tokens.is_some() {
+                on_usage(
+                    usage_prompt_tokens.unwrap_or(0),
+                    usage_cached_tokens.unwrap_or(0),
+                    usage_cache_hit || usage_cached_tokens.unwrap_or(0) > 0,
+                );
+            }
             return Ok(());
         }
+    }
+    if usage_prompt_tokens.is_some() || usage_cached_tokens.is_some() {
+        on_usage(
+            usage_prompt_tokens.unwrap_or(0),
+            usage_cached_tokens.unwrap_or(0),
+            usage_cache_hit || usage_cached_tokens.unwrap_or(0) > 0,
+        );
     }
     if !headers_done {
         return Err("empty response from the cluster API".into());
@@ -1373,6 +1436,7 @@ mod stream_tests {
             &mut |t| text.push_str(t),
             &mut |t| reasoning.push_str(t),
             &mut |d, n, r| prog.push((d, n, r)),
+            &mut |_, _, _| {},
         );
         (out, text, reasoning, prog)
     }
@@ -1399,6 +1463,39 @@ mod stream_tests {
         // The comment must never leak into the reply text, and must be decoded.
         // A cache HIT must be readable as one: 6 of 8 prompt tokens reused.
         assert_eq!(prog, vec![(6, 8, 6), (8, 8, 6)]);
+    }
+
+    #[test]
+    fn terminal_usage_reports_prompt_and_cache_hit() {
+        let script: &'static [u8] = Box::leak(
+            format!(
+                "{HEAD}\
+                 event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":128}}}}}}\n\n\
+                 event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"ok\"}}}}\n\n\
+                 event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":2}},\"cache_hit\":true,\"cached_tokens\":96}}\n\n\
+                 event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            )
+            .into_boxed_str(),
+        )
+        .as_bytes();
+        let url = serve(script);
+        let cancel = AtomicBool::new(false);
+        let mut usages = Vec::new();
+        let msgs = serde_json::json!([{ "role": "user", "content": "hi" }]);
+        let out = super::stream_chat_inner(
+            &url,
+            &msgs,
+            "",
+            "m",
+            None,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_, _, _| {},
+            &mut |prompt, cached, hit| usages.push((prompt, cached, hit)),
+        );
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(usages, vec![(128, 96, true)]);
     }
 
     #[test]
@@ -1593,6 +1690,7 @@ cluster.\"},\"prompt_tokens\":32984,\"context_size\":32768}";
                     &mut |t| text.push_str(t),
                     &mut |_| {},
                     &mut |_, _, _| {},
+                    &mut |_, _, _| {},
                 );
                 (out, text)
             })
@@ -1686,6 +1784,7 @@ cluster.\"},\"prompt_tokens\":32984,\"context_size\":32768}";
             &cancel,
             &mut |_| {},
             &mut |_| {},
+            &mut |_, _, _| {},
             &mut |_, _, _| {},
         );
         let dt = t0.elapsed();

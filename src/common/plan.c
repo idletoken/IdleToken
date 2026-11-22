@@ -81,6 +81,44 @@ idletoken_mode idletoken_mode_decide_quant(const idletoken_model_spec *model,
     for (int i = 0; i < n; i++) {
         sum_vram += nodes[i].vram_usable;
     }
+    /* Engram has an indivisible coordinator-local placement constraint, so
+     * the old aggregate advisor below is not an honest preview for it: spare
+     * RAM or VRAM on a worker cannot hold the lookup tables. Reuse the native
+     * per-node planner with manifest-estimated tensor buckets instead. Node 0
+     * is the coordinator throughout the advisor/capability call chain. The
+     * result stays a preview (`estimated`); runtime still requires the exact
+     * downloaded GGUF directory. */
+    const idletoken_model_variant *selected =
+        idletoken_model_variant_get(model, quant);
+    if (selected && selected->engram_table_bytes > 0) {
+        idletoken_llm_model_size preview;
+        idletoken_llama_plan plan;
+        if (idletoken_model_size_resolve(model, quant, NULL, &preview,
+                                         NULL, 0) != 0) {
+            if (why) snprintf(why, whylen,
+                              "refuse: cannot resolve %s's Engram resource layout",
+                              model->id);
+            return IDLETOKEN_MODE_REFUSE;
+        }
+        const double kv_scale = idletoken_llama_kv_growth_scale_for_weight(
+            idletoken_quant_weight_bits(quant));
+        if (kv_scale != 1.0)
+            idletoken_llama_model_kv_scale(&preview, kv_scale);
+        if (idletoken_plan_llamacpp(&preview, nodes, n, 0, ctx_size, 0,
+                                    &plan) != 0) {
+            if (why) snprintf(why, whylen,
+                              "refuse: internal Engram planner error for %s",
+                              model->id);
+            return IDLETOKEN_MODE_REFUSE;
+        }
+        if (why) snprintf(why, whylen, "%s", plan.why);
+        if (plan.kind == IDLETOKEN_LLPLAN_REFUSE) {
+            if (shortfall_out && plan.gpu_need_bytes > sum_vram)
+                *shortfall_out = plan.gpu_need_bytes - sum_vram;
+            return IDLETOKEN_MODE_REFUSE;
+        }
+        return plan.mode;
+    }
     if (sum_vram >= needed) {
         if (why) snprintf(why, whylen,
                           "GPU_ONLY: %.1f GiB VRAM >= %.1f GiB needed (%s)",
@@ -333,22 +371,35 @@ uint64_t idletoken_llama_compute_bytes(const idletoken_llm_model_size *model,
      * Nothing is interpolated between them: the low tiers are dominated by an
      * n_ubatch floor and only the high end is linear in ctx, so a midpoint
      * would be wrong in both directions depending on where you stood. */
-    uint64_t cuda = 0, metal = 0;
+    uint64_t cuda = 0, metal = 0, architecture_floor = 0;
     switch (idletoken_llama_ctx_tier_of(ctx_size)) {
         case IDLETOKEN_CTX_TIER_128K:
             cuda  = model->compute_bytes_128k_cuda;
             metal = model->compute_bytes_128k_metal;
+            architecture_floor = model->candidate_mask_workspace_floor_128k;
             break;
         case IDLETOKEN_CTX_TIER_256K:
             cuda  = model->compute_bytes_256k_cuda;
             metal = model->compute_bytes_256k_metal;
+            architecture_floor = model->candidate_mask_workspace_floor_256k;
             break;
         case IDLETOKEN_CTX_TIER_1M:
             cuda  = model->compute_bytes_1m_cuda;
             metal = model->compute_bytes_1m_metal;
+            architecture_floor = model->candidate_mask_workspace_floor_1m;
             break;
         default:
             return 0;   /* not a product tier — refuse, never round */
+    }
+    /* The values above are complete backend measurements, so adding the mask
+     * floor would count the same allocation twice. It is instead a negative
+     * control on the measurement: a non-zero total smaller than a tensor the
+     * graph necessarily materializes is stale or was measured on the wrong
+     * graph, and must behave like no measurement at all. Validate each backend
+     * independently; one good Metal number cannot make a bad CUDA row safe. */
+    if (architecture_floor > 0) {
+        if (cuda < architecture_floor) cuda = 0;
+        if (metal < architecture_floor) metal = 0;
     }
     switch (backend) {
         case IDLETOKEN_NODE_BACKEND_CUDA:  return cuda;
@@ -1083,9 +1134,11 @@ static int try_cluster_moe_hybrid(const idletoken_llm_model_size *model,
         if (slot == 0 && host_ram) {
             if (owner.ram_usable < host_ram) return 0;
             owner.ram_usable -= host_ram;
-            if (owner.ram_pinnable)
-                owner.ram_pinnable = owner.ram_pinnable > host_ram
-                    ? owner.ram_pinnable - host_ram : 1;
+            /* Host workspace spends ordinary physical RAM, not page-locked
+             * expert bytes.  The remaining expert capacity is therefore
+             * min(pinnable, remaining physical), not pinnable-host_ram. */
+            if (owner.ram_pinnable > owner.ram_usable)
+                owner.ram_pinnable = owner.ram_usable;
         }
         const idletoken_node_mem * nd = &owner;
         const uint32_t min_hi = (uint32_t)used;
@@ -1200,8 +1253,15 @@ static int try_cluster_moe_hybrid(const idletoken_llm_model_size *model,
             uint64_t vram_sum = 0, ram_cap_sum = 0, tight_cap = 0;
             int eligible = 0, tight = -1;
             for (int i = 0; i < n; ++i) {
-                const idletoken_node_mem * nd = &nodes[out->order[i]];
-                vram_sum = sat_add_u64(vram_sum, nd->vram_usable);
+                idletoken_node_mem available = nodes[out->order[i]];
+                vram_sum = sat_add_u64(vram_sum, available.vram_usable);
+                if (i == 0 && host_ram) {
+                    if (available.ram_usable < host_ram) continue;
+                    available.ram_usable -= host_ram;
+                    if (available.ram_pinnable > available.ram_usable)
+                        available.ram_pinnable = available.ram_usable;
+                }
+                const idletoken_node_mem * nd = &available;
                 if (nd->unified || nd->backend != IDLETOKEN_NODE_BACKEND_CUDA ||
                     nd->ram_usable == 0)
                     continue;
@@ -1339,6 +1399,73 @@ static int try_cluster_moe_hybrid(const idletoken_llm_model_size *model,
     return 1;
 }
 
+/* Exact sparse-table accounting is a launch requirement. A manifest-only
+ * total may drive the pre-download resource card, but it is marked estimated
+ * downstream and the coordinator already refuses estimated plans. */
+static int engram_table_layout_consistent(
+        const idletoken_llm_model_size *model) {
+    if (!model || model->engram_table_bytes_total == 0) return 1;
+    if (model->engram_table_bytes_total > model->total_bytes ||
+        model->n_layers == 0 ||
+        model->n_layers > IDLETOKEN_LLPLAN_MAX_LAYERS ||
+        (model->engram_table_bytes_complete &&
+         model->engram_table_bytes_estimated)) return 0;
+    if (!model->engram_table_bytes_complete &&
+        !model->engram_table_bytes_estimated) return 0;
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < model->n_layers; ++i) {
+        if (model->engram_table_bytes_per_layer[i] >
+            model->weight_bytes_per_layer[i]) return 0;
+        sum = sat_add_u64(sum, model->engram_table_bytes_per_layer[i]);
+    }
+    return sum == model->engram_table_bytes_total;
+}
+
+/* Build the GPU-visible model after extracting its sparse Engram lookup
+ * tables. For a GPU_ONLY attempt the tables are re-added as an indivisible
+ * coordinator-local allocation (`mmproj_bytes` already has precisely those
+ * placement semantics). For a host attempt the caller charges the same bytes
+ * to coordinator RAM instead. The temporary copy never escapes this planner;
+ * the real vision-tower field and registry remain unchanged. */
+static int engram_model_without_tables(
+        const idletoken_llm_model_size *model,
+        int pin_on_coordinator_gpu,
+        idletoken_llm_model_size *out) {
+    if (!model || !out || !engram_table_layout_consistent(model)) return -1;
+    *out = *model;
+    const uint64_t bytes = model->engram_table_bytes_total;
+    if (!bytes) return 0;
+    out->total_bytes -= bytes;
+
+    if (model->engram_table_bytes_complete ||
+        model->engram_table_bytes_estimated) {
+        for (uint32_t i = 0; i < model->n_layers; ++i)
+            out->weight_bytes_per_layer[i] -=
+                model->engram_table_bytes_per_layer[i];
+    }
+
+    out->engram_table_bytes_total = 0;
+    memset(out->engram_table_bytes_per_layer, 0,
+           sizeof out->engram_table_bytes_per_layer);
+    out->engram_table_bytes_complete = 0;
+    out->engram_table_bytes_estimated = 0;
+    out->engram_table_payload_bytes_total = 0;
+    memset(out->engram_table_payload_bytes_per_layer, 0,
+           sizeof out->engram_table_payload_bytes_per_layer);
+    out->engram_table_payload_bytes_complete = 0;
+    if (pin_on_coordinator_gpu) {
+        const uint64_t fixed = sat_add_u64(out->mmproj_bytes, bytes);
+        if (fixed == UINT64_MAX) return -1;
+        out->mmproj_bytes = fixed;
+    }
+    return 0;
+}
+
+static int plan_llamacpp_core(const idletoken_llm_model_size *model,
+                              const idletoken_node_mem *nodes, int n,
+                              int coordinator, uint32_t ctx_size,
+                              int force_cluster, idletoken_llama_plan *out,
+                              int suggest_ctx);
 static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
                                const idletoken_node_mem *nodes, int n,
                                int coordinator, uint32_t ctx_size,
@@ -1462,13 +1589,32 @@ int idletoken_plan_llamacpp_requirement_envelope(
                             int force_cluster,
                             uint64_t *gpu_need_out,
                             uint64_t *ram_need_out) {
+    if (!gpu_need_out || !ram_need_out) return -1;
+    idletoken_llama_requirement_envelope envelope;
+    if (idletoken_plan_llamacpp_requirement_envelope_components(
+            model, nodes, n, coordinator, ctx_size, force_cluster,
+            &envelope) != 0)
+        return -1;
+    *gpu_need_out = envelope.gpu_need_bytes;
+    *ram_need_out = envelope.ram_need_bytes;
+    return 0;
+}
+
+int idletoken_plan_llamacpp_requirement_envelope_components(
+                            const idletoken_llm_model_size *model,
+                            const idletoken_node_mem *nodes, int n,
+                            int coordinator, uint32_t ctx_size,
+                            int force_cluster,
+                            idletoken_llama_requirement_envelope *out) {
     static const uint32_t tiers[] = { IDLETOKEN_CTX_TIER_128K,
                                       IDLETOKEN_CTX_TIER_256K,
                                       IDLETOKEN_CTX_TIER_1M };
-    if (!model || !nodes || !gpu_need_out || !ram_need_out ||
+    if (!model || !nodes || !out ||
         !idletoken_llama_is_ctx_tier(ctx_size)) return -1;
 
-    uint64_t gpu = 0, ram = 0;
+    idletoken_llama_requirement_envelope envelope = {
+        .requirements_complete = 1,
+    };
     int seen = 0;
     for (size_t i = 0; i < sizeof tiers / sizeof tiers[0]; ++i) {
         if (tiers[i] > ctx_size) break;
@@ -1476,27 +1622,48 @@ int idletoken_plan_llamacpp_requirement_envelope(
         if (plan_llamacpp_inner(model, nodes, n, coordinator, tiers[i],
                                 force_cluster, &probe, 0) != 0)
             return -1;
-        if (probe.gpu_need_bytes > gpu) gpu = probe.gpu_need_bytes;
-        if (probe.ram_need_bytes > ram) ram = probe.ram_need_bytes;
+        if (!probe.requirements_complete)
+            envelope.requirements_complete = 0;
+        const uint64_t coordinator_host = sat_add_u64(
+            probe.mtp_host_ram_bytes, probe.engram_host_ram_bytes);
+        /* Every planner outcome, including a refused Hybrid-shaped
+         * alternative, classifies its RAM need into these two pools.  Treat a
+         * mismatch as an internal error instead of underflowing and publishing
+         * an optimistic resource card. */
+        if (coordinator_host > probe.ram_need_bytes) return -1;
+        const uint64_t owner_expert =
+            probe.ram_need_bytes - coordinator_host;
+        if (probe.gpu_need_bytes > envelope.gpu_need_bytes)
+            envelope.gpu_need_bytes = probe.gpu_need_bytes;
+        if (probe.ram_need_bytes > envelope.ram_need_bytes)
+            envelope.ram_need_bytes = probe.ram_need_bytes;
+        if (owner_expert > envelope.owner_expert_ram_bytes)
+            envelope.owner_expert_ram_bytes = owner_expert;
+        if (coordinator_host > envelope.coordinator_host_ram_bytes)
+            envelope.coordinator_host_ram_bytes = coordinator_host;
         seen = 1;
     }
     if (!seen) return -1;
-    *gpu_need_out = gpu;
-    *ram_need_out = ram;
+    *out = envelope;
     return 0;
 }
 
-static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
-                               const idletoken_node_mem *nodes, int n,
-                               int coordinator, uint32_t ctx_size,
-                               int force_cluster, idletoken_llama_plan *out,
-                               int suggest_ctx) {
+static int plan_llamacpp_core(const idletoken_llm_model_size *model,
+                              const idletoken_node_mem *nodes, int n,
+                              int coordinator, uint32_t ctx_size,
+                              int force_cluster, idletoken_llama_plan *out,
+                              int suggest_ctx) {
     if (!model || !nodes || !out || n <= 0 || n > IDLETOKEN_LLPLAN_MAX_NODES ||
         coordinator < 0 || coordinator >= n || model->total_bytes == 0)
         return -1;
     memset(out, 0, sizeof(*out));
     out->single_node = -1;
     out->layer0_node = -1;
+    /* A normal plan/refusal carries measured numeric requirements.  The two
+     * pre-admission measurement failures below clear this explicitly so a
+     * zero-initialized gpu_need_bytes can never be rendered as a zero-byte
+     * hardware shortfall. */
+    out->requirements_complete = 1;
     /* Travels with every outcome, refusals included: what the caller may do
      * with this answer depends on whether the expert layout was read from the
      * file or spread from the manifest. */
@@ -1515,6 +1682,7 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
     const uint8_t backend = idletoken_llama_roster_backend(nodes, n);
     if (idletoken_llama_mtp_bytes(model, ctx_size, backend) == UINT64_MAX) {
         out->kind = IDLETOKEN_LLPLAN_REFUSE;
+        out->requirements_complete = 0;
         snprintf(out->why, sizeof(out->why),
                  "[RESOURCE_INSUFFICIENT] MTP is enabled for this GGUF, but its "
                  "draft cache geometry or measured GPU workspace for a %u-token "
@@ -1525,6 +1693,7 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
     }
     if (idletoken_llama_compute_bytes(model, ctx_size, backend) == 0) {
         out->kind = IDLETOKEN_LLPLAN_REFUSE;
+        out->requirements_complete = 0;
         snprintf(out->why, sizeof(out->why),
                  "[RESOURCE_INSUFFICIENT] this model has no measured GPU "
                  "workspace for a %u-token context, so its memory requirement "
@@ -1559,9 +1728,8 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
             return 0;
         }
         coord_expert_mem.ram_usable -= host_ram;
-        if (coord_expert_mem.ram_pinnable)
-            coord_expert_mem.ram_pinnable = coord_expert_mem.ram_pinnable > host_ram
-                ? coord_expert_mem.ram_pinnable - host_ram : 1;
+        if (coord_expert_mem.ram_pinnable > coord_expert_mem.ram_usable)
+            coord_expert_mem.ram_pinnable = coord_expert_mem.ram_usable;
     }
     const uint64_t coord_usable = idletoken_llama_node_usable(&nodes[coordinator]);
 
@@ -1592,6 +1760,14 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
         out->mode = IDLETOKEN_MODE_GPU_ONLY;
         out->single_node = coordinator;
         out->layer0_node = coordinator;
+        /* Keep SINGLE diagnostics as complete as the CLUSTER and MoE-Hybrid
+         * paths below. This is also the plan consumed by the Engram wrapper:
+         * the wrapper can add the extracted table bytes only if the base
+         * model's resident need and working set were recorded first. */
+        out->hard_need_bytes = idletoken_llama_hard_need(
+            model, ctx_size, 1, backend);
+        out->working_set_bytes = idletoken_llama_working_set(model);
+        out->working_set_fits = 1;
         snprintf(out->why, sizeof(out->why),
                  "SINGLE: %.2f GiB needed (weights %.2f + KV@%u + overhead) fits "
                  "the coordinator's %.2f GiB usable — clustering would only add "
@@ -1715,7 +1891,7 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
                          (double)out->gpu_need_bytes / (double)GiB,
                          (double)coord_usable / (double)GiB, selected,
                          (double)selected_ram / (double)GiB,
-                         (double)nodes[coordinator].ram_usable / (double)GiB,
+                         (double)coord_expert_mem.ram_usable / (double)GiB,
                          cache_note);
                 return 0;
             }
@@ -1728,7 +1904,7 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
                 out->cpu_moe_bytes = ram_short_ram;
                 out->gpu_need_bytes = ram_short_gpu;
                 out->ram_need_bytes = sat_add_u64(ram_short_ram, host_ram);
-                if (nodes[coordinator].ram_pinnable > 0)
+                if (coord_expert_mem.ram_pinnable > 0)
                     snprintf(out->why, sizeof(out->why),
                              "[RESOURCE_INSUFFICIENT] MoE Hybrid can close the GPU "
                              "shortfall by placing %.2f GiB of expert tensors in "
@@ -1737,8 +1913,8 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
                              "GPU. Free system memory or choose a smaller "
                              "quantization.",
                              (double)ram_short_ram / (double)GiB,
-                             (double)nodes[coordinator].ram_usable / (double)GiB,
-                             (double)nodes[coordinator].ram_pinnable / (double)GiB);
+                             (double)coord_expert_mem.ram_usable / (double)GiB,
+                             (double)coord_expert_mem.ram_pinnable / (double)GiB);
                 else
                     snprintf(out->why, sizeof(out->why),
                              "[RESOURCE_INSUFFICIENT] MoE Hybrid can close the GPU "
@@ -1746,7 +1922,7 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
                              "RAM, but only %.2f GiB of usable RAM is available. "
                              "Free system memory or choose a smaller quantization.",
                              (double)ram_short_ram / (double)GiB,
-                             (double)nodes[coordinator].ram_usable / (double)GiB);
+                             (double)coord_expert_mem.ram_usable / (double)GiB);
                 append_ctx_hint(out, model, nodes, n, coordinator, ctx_size,
                                 force_cluster, suggest_ctx);
                 return 0;
@@ -2146,6 +2322,127 @@ static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
                  "pinned to the coordinator (node %d).",
                  (double)need1 / (double)GiB, (double)coord_usable / (double)GiB,
                  n, (double)total_usable / (double)GiB, coordinator);
+    }
+    return 0;
+}
+
+/* DeepSeek V4.1 Engram is an automatic extension of the existing HYBRID
+ * planner, not a user-visible mode. First preserve the normal preference:
+ * pin the sparse tables to the coordinator GPU and let the ordinary planner
+ * try GPU_ONLY (or its existing owner-local expert Hybrid). Only when that
+ * placement refuses may a discrete coordinator move the complete tables into
+ * its own RAM and retry. Unified memory has one physical pool, so a host retry
+ * cannot unlock capacity there and is deliberately skipped. */
+static int plan_llamacpp_inner(const idletoken_llm_model_size *model,
+                               const idletoken_node_mem *nodes, int n,
+                               int coordinator, uint32_t ctx_size,
+                               int force_cluster, idletoken_llama_plan *out,
+                               int suggest_ctx) {
+    if (!model || !nodes || !out || n <= 0 ||
+        coordinator < 0 || coordinator >= n)
+        return -1;
+    const uint64_t table_bytes = model->engram_table_bytes_total;
+    if (!table_bytes)
+        return plan_llamacpp_core(model, nodes, n, coordinator, ctx_size,
+                                  force_cluster, out, suggest_ctx);
+
+    if (!engram_table_layout_consistent(model)) {
+        memset(out, 0, sizeof(*out));
+        out->kind = IDLETOKEN_LLPLAN_REFUSE;
+        out->requirements_complete = 0;
+        out->single_node = -1;
+        out->layer0_node = -1;
+        snprintf(out->why, sizeof out->why,
+                 "[RESOURCE_INSUFFICIENT] this GGUF declares sparse Engram "
+                 "lookup tables, but their exact padded tensor layout is "
+                 "missing or inconsistent. Automatic Hybrid will not guess "
+                 "their coordinator-local GPU/RAM placement.");
+        return 0;
+    }
+
+    idletoken_llm_model_size gpu_model;
+    if (engram_model_without_tables(model, 1, &gpu_model) != 0) return -1;
+    int rc = plan_llamacpp_core(&gpu_model, nodes, n, coordinator, ctx_size,
+                                force_cluster, out, suggest_ctx);
+    if (rc != 0) return rc;
+    out->estimated |= model->engram_table_bytes_estimated ? 1 : 0;
+    out->engram_table_bytes = table_bytes;
+    out->engram_table_local = 1;
+    out->engram_table_host = 0;
+    out->working_set_bytes = sat_add_u64(out->working_set_bytes, table_bytes);
+    if (out->kind != IDLETOKEN_LLPLAN_REFUSE) {
+        const size_t used = strlen(out->why);
+        if (used + 1 < sizeof out->why)
+            snprintf(out->why + used, sizeof out->why - used,
+                     " The %.2f GiB sparse Engram lookup tables are pinned to "
+                     "the coordinator's local GPU; token-derived row indices "
+                     "never reach an RPC worker.",
+                     (double)table_bytes / (double)GiB);
+        return 0;
+    }
+
+    const idletoken_llama_plan gpu_refusal = *out;
+    if (nodes[coordinator].unified) return 0;
+
+    if (nodes[coordinator].ram_usable < table_bytes) {
+        *out = gpu_refusal;
+        out->engram_table_host = 1; /* refused host-shaped alternative */
+        out->engram_host_ram_bytes = table_bytes;
+        out->ram_need_bytes = sat_add_u64(out->ram_need_bytes, table_bytes);
+        const size_t used = strlen(out->why);
+        if (used + 1 < sizeof out->why)
+            snprintf(out->why + used, sizeof out->why - used,
+                     " The fallback Engram Hybrid placement also refuses: its "
+                     "complete %.2f GiB lookup tables must stay in this "
+                     "coordinator's RAM, but only %.2f GiB is usable; remote "
+                     "RAM, mmap and page cache do not count.",
+                     (double)table_bytes / (double)GiB,
+                     (double)nodes[coordinator].ram_usable / (double)GiB);
+        return 0;
+    }
+
+    idletoken_llm_model_size host_model;
+    if (engram_model_without_tables(model, 0, &host_model) != 0) return -1;
+    idletoken_node_mem host_nodes[IDLETOKEN_LLPLAN_MAX_NODES];
+    memcpy(host_nodes, nodes, (size_t)n * sizeof(*host_nodes));
+    host_nodes[coordinator].ram_usable -= table_bytes;
+    if (host_nodes[coordinator].ram_pinnable >
+        host_nodes[coordinator].ram_usable)
+        host_nodes[coordinator].ram_pinnable =
+            host_nodes[coordinator].ram_usable;
+
+    rc = plan_llamacpp_core(&host_model, host_nodes, n, coordinator, ctx_size,
+                            force_cluster, out, suggest_ctx);
+    if (rc != 0) return rc;
+    out->estimated |= model->engram_table_bytes_estimated ? 1 : 0;
+    out->engram_table_bytes = table_bytes;
+    out->engram_table_local = 1;
+    out->engram_table_host = 1;
+    out->engram_host_ram_bytes = table_bytes;
+    out->ram_need_bytes = sat_add_u64(out->ram_need_bytes, table_bytes);
+    out->hard_need_bytes = sat_add_u64(out->hard_need_bytes, table_bytes);
+    out->working_set_bytes = sat_add_u64(out->working_set_bytes, table_bytes);
+    if (out->kind != IDLETOKEN_LLPLAN_REFUSE) {
+        const char *kind = out->kind == IDLETOKEN_LLPLAN_SINGLE
+            ? "SINGLE" : "CLUSTER";
+        const char *moe = out->cluster_moe_hybrid || out->n_cpu_moe
+            ? " plus owner-local routed experts" : "";
+        char base[sizeof out->why];
+        snprintf(base, sizeof base, "%s", out->why);
+        out->mode = IDLETOKEN_MODE_HYBRID;
+        snprintf(out->why, sizeof out->why,
+                 "%s HYBRID (Engram%s): %.2f GiB of sparse lookup tables stay "
+                 "in coordinator RAM after the local-GPU placement refused. "
+                 "They are fully charged and never mmap/stream from disk or "
+                 "move over RPC. %s",
+                 kind, moe, (double)table_bytes / (double)GiB, base);
+    } else {
+        const size_t used = strlen(out->why);
+        if (used + 1 < sizeof out->why)
+            snprintf(out->why + used, sizeof out->why - used,
+                     " This retry already reserves %.2f GiB of coordinator "
+                     "RAM for the Engram lookup tables.",
+                     (double)table_bytes / (double)GiB);
     }
     return 0;
 }

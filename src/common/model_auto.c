@@ -61,6 +61,76 @@ static int arch_u32(const idletoken_gguf_meta *m, const char *arch,
     return idletoken_gguf_meta_u32(m, key, out);
 }
 
+/* Validate the irreducible allocation created by DeepSeek V4.1's two-level
+ * candidate selector. The backend dry-run remains the source of truth for the
+ * complete graph workspace; this only establishes a lower bound which that
+ * measurement cannot physically undercut.
+ *
+ * The managed server fixes n_ubatch at llama.cpp's 512-token default, and the
+ * sidecar locks the whole measured graph profile (including context/ubatch).
+ * At candidate source ratio 1, build_candidate_mask materializes an F32
+ * [ctx,n_ubatch] tensor, so the three exact floors are ctx * 512 *
+ * sizeof(float). Do not generalize a future compressed source here: its
+ * lifetime and padded row count need a new audit. */
+static int candidate_mask_workspace_floors(
+        const idletoken_gguf_meta *m, const char *arch,
+        uint32_t n_layers, uint32_t ctx_max,
+        uint64_t *floor_128k, uint64_t *floor_256k, uint64_t *floor_1m) {
+    uint32_t source = 0, block = 0, topk = 0;
+    const int has_source =
+        arch_u32(m, arch, "attention.candidate_source_layer_id", &source) == 0;
+    const int has_block =
+        arch_u32(m, arch, "attention.candidate_block_size", &block) == 0;
+    const int has_topk =
+        arch_u32(m, arch, "attention.candidate_topk_blocks", &topk) == 0;
+    const int count = has_source + has_block + has_topk;
+    const int is_deepseek41 = strcmp(arch, "deepseek41") == 0;
+    *floor_128k = *floor_256k = *floor_1m = 0;
+    /* Candidate selection is architectural for DeepSeek V4.1, not an
+     * optional optimization. Accepting all three keys as absent would produce
+     * zero floors while the candidate engine refuses the same GGUF. Other
+     * architectures retain the old no-metadata/no-floor behaviour. */
+    if (count == 0) return is_deepseek41 ? -1 : 0;
+    if (count != 3 || !is_deepseek41 || source >= n_layers ||
+        block == 0 || topk == 0 || block > 0x7fffffffu ||
+        topk > 0x7fffffffu || (uint64_t)block * topk > 0xffffffffull)
+        return -1;
+
+    char ratios_key[128];
+    snprintf(ratios_key, sizeof ratios_key,
+             "%s.attention.compress_ratios", arch);
+    uint64_t n_ratios = 0;
+    int32_t source_ratio = 0;
+    if (idletoken_gguf_meta_arr_len(m, ratios_key, &n_ratios) != 0 ||
+        n_ratios < n_layers ||
+        source >= n_ratios ||
+        idletoken_gguf_meta_arr_i32(m, ratios_key, source,
+                                    &source_ratio) != 0 ||
+        source_ratio != 1)
+        return -1;
+
+    const uint64_t activation_rows = (uint64_t)block * topk;
+    /* The engine enables the two-level selector only after the compressed
+     * stream grows beyond this threshold. With the required source ratio 1,
+     * a context no larger than the threshold never activates it; admitting a
+     * nonzero/zero boundary as a usable candidate graph would validate the
+     * wrong execution path. */
+    if (ctx_max == 0 || (uint64_t)ctx_max <= activation_rows)
+        return -1;
+    const uint32_t tiers[] = {
+        IDLETOKEN_CTX_TIER_128K,
+        IDLETOKEN_CTX_TIER_256K,
+        IDLETOKEN_CTX_TIER_1M,
+    };
+    uint64_t *floors[] = { floor_128k, floor_256k, floor_1m };
+    for (size_t i = 0; i < sizeof(tiers) / sizeof(tiers[0]); ++i) {
+        const uint64_t ctx = ctx_max && ctx_max < tiers[i] ? ctx_max : tiers[i];
+        if (ctx > activation_rows)
+            *floors[i] = ctx * 512ull * 4ull; /* GGML_TYPE_F32 */
+    }
+    return 0;
+}
+
 /* --- tensor directory: layer vs shared byte split -------------------------
  * Tensor sizes are recovered from offset deltas (offsets are ascending in
  * every llama.cpp-family writer; we sort defensively anyway), which includes
@@ -345,6 +415,16 @@ int idletoken_model_from_gguf(const char *path, idletoken_auto_model *out,
     uint32_t hc_streams = 1;
     (void)arch_u32(m, out->arch, "hyper_connection.count", &hc_streams);
 
+    uint64_t candidate_floor_128k = 0;
+    uint64_t candidate_floor_256k = 0;
+    uint64_t candidate_floor_1m = 0;
+    if (candidate_mask_workspace_floors(
+            m, out->arch, n_layers, ctx_max,
+            &candidate_floor_128k, &candidate_floor_256k,
+            &candidate_floor_1m) != 0)
+        FAILF("%s has incomplete or unsupported candidate-mask metadata; "
+              "managed admission cannot validate its graph workspace", base);
+
     uint64_t layer_b = 0, shared_b = 0;
     const uint64_t data_off = idletoken_gguf_data_offset(m);
     const uint64_t data_bytes =
@@ -389,6 +469,9 @@ int idletoken_model_from_gguf(const char *path, idletoken_auto_model *out,
     s->dsv4_csa_bytes_per_cell = dsv4_csa;
     s->dsv4_hca_bytes_per_cell = dsv4_hca;
     s->dsv4_fixed_bytes_per_seq = dsv4_fixed;
+    s->candidate_mask_workspace_floor_128k = candidate_floor_128k;
+    s->candidate_mask_workspace_floor_256k = candidate_floor_256k;
+    s->candidate_mask_workspace_floor_1m = candidate_floor_1m;
     /* Engine compute buffers + margin. ESTIMATE, calibration TODO (WS-B2):
      * llama.cpp's compute buffer scales with n_embd and batch size; 1 GiB
      * covers every model measured so far on the M4/DGX with headroom. */

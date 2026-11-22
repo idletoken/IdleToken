@@ -418,6 +418,7 @@ export const STRINGS = {
     "cluster.loadingHint": "First start downloads this machine's model shard — allow a few minutes on a fast network.",
     "capacity.available": "Available",
     "capacity.availableRam": "Available memory",
+    "capacity.coordinatorRam": "Coordinator RAM",
     /* Every requirement figure says "estimated" (2026-09-13, owner's ruling).
      * The numbers come from the planner the coordinator admits with, but they
      * are still a prediction of runtime memory, and a user who picked a model
@@ -941,6 +942,7 @@ export const STRINGS = {
     "cluster.loadingHint": "首次启动需下载本机的模型分片——视网速可能需要几分钟。",
     "capacity.available": "可用",
     "capacity.availableRam": "可用内存",
+    "capacity.coordinatorRam": "协调者内存",
     "capacity.required": "需要（预估）",
     "capacity.minimum": "最低需要（预估）",
     "capacity.reserveBudget": "需预留（预估）",

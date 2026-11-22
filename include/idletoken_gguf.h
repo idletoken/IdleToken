@@ -90,6 +90,12 @@ int idletoken_gguf_tensor_info(const idletoken_gguf_meta *m, uint64_t idx,
 /* By name; -1 when absent. */
 int idletoken_gguf_tensor_find(const idletoken_gguf_meta *m, const char *name,
                             idletoken_gguf_tensor *out);
+/* Exact contiguous payload size used by the pinned engine's ggml_nbytes().
+ * This is deliberately NOT the padded span to the next GGUF tensor. Returns
+ * 0 on success, -1 for an unknown type, zero/overflowing dimensions, or a
+ * quantized row whose first dimension is not block-aligned. */
+int idletoken_gguf_tensor_nbytes(const idletoken_gguf_tensor *tensor,
+                                uint64_t *out);
 /* Absolute file offset where tensor data begins (header padded to
  * general.alignment, default 32). */
 uint64_t idletoken_gguf_data_offset(const idletoken_gguf_meta *m);

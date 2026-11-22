@@ -29,6 +29,13 @@ export interface ModelVariant {
   quant: string; // "Q4_K_M" .. "BF16"; matches the engine ASSIGN_PLAN.quant
   layer_weight_bytes: number;
   shared_weight_bytes: number;
+  /** Exact padded routed-expert spans, already included in layer weights. */
+  expert_weight_bytes?: number;
+  expert_max_tensor_bytes?: number;
+  /** DeepSeek V4.1 sparse lookup tables only (not Engram Q/K/WKV), already
+   * included in layer weights and always coordinator-local. */
+  engram_table_bytes?: number;
+  engram_tables?: { layer: number; bytes: number }[];
   repo: string;
   gguf: string;
   /** Verified appended NextN blocks in this exact pinned GGUF variant. */
@@ -119,6 +126,12 @@ export interface ModelManifest {
   compute_bytes_128k_metal?: number[];
   compute_bytes_256k_metal?: number[];
   compute_bytes_1m_metal?: number[];
+  /** Architecture-derived lower bound on the complete measured graph
+   * workspace. This is a validator, not an extra allocation to add: the
+   * backend dry-run total already contains the candidate mask. */
+  candidate_mask_workspace_floor_128k?: number;
+  candidate_mask_workspace_floor_256k?: number;
+  candidate_mask_workspace_floor_1m?: number;
   /** Default MTP draft context: f16 cache plus measured workspace. The
    * weights are already included above; these arrays use target KV-tier
    * indexing because the target and draft graphs are measured together. */
@@ -643,18 +656,28 @@ export function computeBytesFor(
   // Mirrors idletoken_llama_ctx_tier_of(): a model whose ceiling falls between
   // tiers launches at its ceiling and reads the slot above it; anything past
   // 256K that is not exactly 1M has no measurement and must refuse, not round.
-  let cuda: number, metal: number;
+  let cuda: number, metal: number, architectureFloor: number;
   if (ctx > 0 && ctx <= 131072) {
     cuda = at(man.compute_bytes_128k_cuda);
     metal = at(man.compute_bytes_128k_metal);
+    architectureFloor = man.candidate_mask_workspace_floor_128k ?? 0;
   } else if (ctx <= 262144) {
     cuda = at(man.compute_bytes_256k_cuda);
     metal = at(man.compute_bytes_256k_metal);
+    architectureFloor = man.candidate_mask_workspace_floor_256k ?? 0;
   } else if (ctx === 1048576) {
     cuda = at(man.compute_bytes_1m_cuda);
     metal = at(man.compute_bytes_1m_metal);
+    architectureFloor = man.candidate_mask_workspace_floor_1m ?? 0;
   } else {
     return 0;
+  }
+  // The dry-run totals already include the mask. A total below a tensor which
+  // the graph necessarily materializes is stale/wrong, so make that backend
+  // unmeasured rather than adding the same allocation twice.
+  if (architectureFloor > 0) {
+    if (cuda < architectureFloor) cuda = 0;
+    if (metal < architectureFloor) metal = 0;
   }
   if (backend === "cuda") return cuda;
   if (backend === "metal") return metal;
@@ -757,6 +780,11 @@ export interface CapacityEstimate {
   haveBytes: number; // this machine's usable VRAM contribution
   gapBytes: number; // max(0, need - have)
   hostableLayers: number; // layers THIS GPU could hold
+  /** False only when an architecture workspace floor is present for this tier
+   * but the selected backend's complete dry-run measurement is missing/stale.
+   * Callers must render an unknown verdict rather than treating its 0-byte
+   * sentinel as a free workspace. Models without such a floor are unchanged. */
+  workspaceComplete: boolean;
   // Node count the estimate was actually computed for.
   nodes: number;
 }
@@ -818,6 +846,101 @@ export function poolRam(nodes: NodeMemory[]): { bytes: number; complete: boolean
   return { bytes, complete };
 }
 
+/** RAM capacities rendered by the resource card after reserving a
+ * coordinator-local Host allocation.
+ *
+ * The two answers deliberately have different scopes:
+ *
+ * - `coordinatorRamBytes` is ordinary physical `ram_usable` from exactly the
+ *   coordinator. MTP Host workspace and prompt-derived Engram lookup tables
+ *   may use only this pool; worker RAM is never added to it.
+ * - `expertRamBytes` is the sum of each eligible owner's page-lock-capped
+ *   expert pool. If the coordinator also holds Host allocations, that same
+ *   reservation is removed from its expert contribution, matching the native
+ *   planner's conservative shared-physical-RAM gate.
+ *
+ * Missing fields stay incomplete instead of falling back across pools. That
+ * matters during rolling upgrades: `ramExpertFree` cannot prove ordinary
+ * physical RAM exists, and `ramFree` cannot prove it can be page-locked. */
+export interface ResourceCardRamPools {
+  coordinatorRamBytes: number;
+  coordinatorComplete: boolean;
+  expertRamBytes: number;
+  expertComplete: boolean;
+}
+
+export function resourceCardRamPools(
+  nodes: NodeMemory[],
+  coordinatorIndex: number,
+  coordinatorHostReserveBytes = 0,
+): ResourceCardRamPools {
+  const coordinator = nodes[coordinatorIndex];
+  const coordinatorRam = coordinator?.ramFree ?? 0;
+  const coordinatorComplete = coordinatorRam > 0;
+  const reserve = Number.isSafeInteger(coordinatorHostReserveBytes)
+    ? Math.max(0, coordinatorHostReserveBytes)
+    : 0;
+  let expertRamBytes = 0;
+  let expertComplete = nodes.length > 0 && coordinatorIndex >= 0 &&
+    coordinatorIndex < nodes.length;
+
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.unifiedMemory) continue;
+    let expert = node.ramExpertFree ?? 0;
+    if (expert <= 0) {
+      expertComplete = false;
+      continue;
+    }
+    if (i === coordinatorIndex && reserve > 0) {
+      if (!coordinatorComplete) {
+        expertComplete = false;
+        expert = 0;
+      } else {
+        // Host buffers spend ordinary physical RAM; they do not consume the
+        // separately measured page-lock ceiling byte-for-byte.  Both gates
+        // apply, so the usable expert pool is their minimum.
+        expert = Math.min(expert, Math.max(0, coordinatorRam - reserve));
+      }
+    }
+    expertRamBytes += expert;
+  }
+  return {
+    coordinatorRamBytes: coordinatorRam,
+    coordinatorComplete,
+    expertRamBytes,
+    expertComplete,
+  };
+}
+
+/** Whether a native REFUSE can be shown as a measured hardware shortfall.
+ * A refusal caused by a zero placeholder for missing roster telemetry is not
+ * evidence that the hardware is short; it stays unknown until the relevant
+ * physical pool is reported. Successful native plans do not use this helper. */
+export function plannerRefusalTelemetryComplete(
+  plan: Pick<PlannerPlan,
+    "requirementsComplete" |
+    "ramNeedBytes" |
+    "budgetOwnerExpertRamNeedBytes" |
+    "budgetCoordinatorHostRamNeedBytes"
+  >,
+  gpuComplete: boolean,
+  pools: ResourceCardRamPools,
+): boolean {
+  // Missing/sub-floor native workspace profiles refuse before a numeric need
+  // exists. Their zero-filled diagnostic fields are not hardware telemetry.
+  if (!plan.requirementsComplete) return false;
+  if (!gpuComplete) return false;
+  if (plan.ramNeedBytes <= 0) return true;
+  const owner = plan.budgetOwnerExpertRamNeedBytes;
+  const host = plan.budgetCoordinatorHostRamNeedBytes;
+  if (!Number.isSafeInteger(owner) || !Number.isSafeInteger(host) ||
+      (owner ?? -1) < 0 || (host ?? -1) < 0 ||
+      (owner ?? 0) + (host ?? 0) < plan.ramNeedBytes) return false;
+  return ((owner ?? 0) <= 0 || pools.expertComplete) &&
+    ((host ?? 0) <= 0 || pools.coordinatorComplete);
+}
+
 export type ClusterCapacityVerdict = "fits" | "short" | "unknown" | "hybrid-check";
 
 /** Classify only what the pre-flight aggregate can prove. RAM in a MoE cluster
@@ -830,7 +953,9 @@ export function clusterCapacityVerdict(
   isMoe: boolean,
   gpuComplete = true,
   ramComplete = true,
+  needComplete = true,
 ): ClusterCapacityVerdict {
+  if (!needComplete) return "unknown";
   if (gpuBytes >= needBytes) return gpuComplete ? "fits" : "unknown";
   if (isMoe && gpuBytes + ramExpertBytes >= needBytes) return "hybrid-check";
   if (!gpuComplete || (isMoe && !ramComplete)) return "unknown";
@@ -867,6 +992,9 @@ export interface MoeLayoutBudget {
   nExpert: number;
   nExpertUsed: number;
   complete: boolean;
+  engramTableBytes: number;
+  engramComplete: boolean;
+  engramEstimated: boolean;
 }
 
 export interface HybridRequirements {
@@ -895,7 +1023,7 @@ export interface PlannerNode {
   label: string;
   /** Bytes this machine must hold in GPU memory under the plan. */
   gpu: number;
-  /** System RAM for owner-local experts plus coordinator MTP Host workspace. */
+  /** System RAM for owner-local experts plus coordinator MTP/Engram Host use. */
   ram: number;
   vramUsable: number;
 }
@@ -907,6 +1035,11 @@ export interface PlannerPlan {
   mode: number;
   hybrid: boolean;
   nCpuMoe: number;
+  /** False when native admission refused before it could form a complete
+   * measured requirement (for example a missing/sub-floor candidate-mask
+   * workspace profile). Numeric need fields are diagnostics only then and
+   * must not be rendered as zero/finite hardware requirements. */
+  requirementsComplete: boolean;
   /** Admitted requirement for the selected runtime placement. Graph reserves
    * are conservative per GPU; Hybrid may trade GPU against RAM as ctx changes. */
   gpuNeedBytes: number;
@@ -914,11 +1047,26 @@ export interface PlannerPlan {
   /** Monotone, conservative UI reservation envelope across every
    * smaller/equal product context at this precision. */
   budgetGpuNeedBytes: number;
+  /** Legacy max(total system RAM at one context), retained for protocol
+   * compatibility. Do not split it in the UI: component peaks may occur at
+   * different contexts. */
   budgetRamNeedBytes: number;
-  /** false = the GGUF's exact expert layout was unavailable, so a MoE model
-   *  could only be planned GPU-only. The card must not present that as the
-   *  Hybrid answer. */
+  /** Component-wise monotone envelope for routed experts. This pool is
+   * page-lock-capped independently on every layer owner. Undefined means an
+   * older sidecar did not publish the split; a refused plan is then unknown. */
+  budgetOwnerExpertRamNeedBytes?: number;
+  /** Component-wise monotone envelope for MTP Host plus Engram Host on the
+   * coordinator. It is compared only with that machine's physical RAM. */
+  budgetCoordinatorHostRamNeedBytes?: number;
+  /** false = the GGUF's exact expert layout was unavailable. */
   expertLayoutExact: boolean;
+  engramTableBytes: number;
+  engramHostRamBytes: number;
+  engramTableLocal: boolean;
+  engramTableHost: boolean;
+  engramLayoutExact: boolean;
+  engramLayoutEstimated: boolean;
+  estimated: boolean;
   nodes: PlannerNode[];
   why: string;
 }
@@ -943,7 +1091,10 @@ export function plannerNodesSpec(
   return nodes
     .map((n, i) => [
       Math.max(0, Math.floor(n.vramFree ?? 0)),
-      Math.max(0, Math.floor(n.ramFree ?? n.ramExpertFree ?? 0)),
+      // Host workspaces and Engram tables require physical RAM. An expert
+      // page-lock ceiling is not evidence for that pool and must not replace a
+      // missing ramFree report (especially for a remote coordinator).
+      Math.max(0, Math.floor(n.ramFree ?? 0)),
       // Physical Host workspace and page-locked experts spend independent
       // limits. One byte is an explicit unusable expert ceiling when the
       // peer omitted its measurement; native zero means unconstrained.
@@ -1032,6 +1183,17 @@ export function estimateClusterCapacity(
   // then OOMs. The precision goes in because it selects the KV cache dtype, and
   // the workspace differs between cache dtypes on some architectures.
   const computeBytes = computeBytesFor(man, ctx, backend, kvQuant);
+  const architectureFloor = ctx > 0 && ctx <= 131072
+    ? (man.candidate_mask_workspace_floor_128k ?? 0)
+    : ctx <= 262144
+      ? (man.candidate_mask_workspace_floor_256k ?? 0)
+      : ctx === 1048576
+        ? (man.candidate_mask_workspace_floor_1m ?? 0)
+        : 0;
+  /* computeBytesFor() uses 0 as its fail-closed sentinel. Preserve that signal
+   * through the aggregate estimate: adding it as a literal zero would make a
+   * stale candidate-mask profile look cheaper and could produce a false fit. */
+  const workspaceComplete = architectureFloor <= 0 || computeBytes > 0;
   // The vision tower, charged ONCE for the cluster rather than per node —
   // mirrors llplan_needed() in src/common/plan.c, and the parity gate compares
   // the two. Once because it cannot be split (the pinned engine's tools/mtmd
@@ -1063,6 +1225,7 @@ export function estimateClusterCapacity(
     haveBytes,
     gapBytes: Math.max(0, needBytes - haveBytes),
     hostableLayers,
+    workspaceComplete,
     nodes: n,
   };
 }
@@ -1101,7 +1264,8 @@ export function pickBestFittingModel(
   const vram = mem.vram_usable;
   for (const m of desc) {
     const q = defaultQuant(m.id);
-    if (estimateClusterCapacity(m, mem, ctx, 1, q).needBytes <= vram) {
+    const estimate = estimateClusterCapacity(m, mem, ctx, 1, q);
+    if (estimate.workspaceComplete && estimate.needBytes <= vram) {
       return { modelId: m.id, quant: q };
     }
   }

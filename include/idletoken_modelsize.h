@@ -96,6 +96,30 @@ int idletoken_model_size_resolve(const idletoken_model_spec *spec,
                                  idletoken_llm_model_size *out,
                                  char *why, size_t why_cap);
 
+/* Canonical managed-Engram v1 digests shared with the candidate engine.
+ * The table record is numeric-layer ordered and binds exact ggml_nbytes
+ * payloads, never padded GGUF spans:
+ *
+ *   idletoken-engram-tables-v1\n
+ *   blk.<layer>.engram_embd.weight\t<decimal-bytes>\n
+ *
+ * The plan record additionally binds placement ("ram" or "gpu"), the exact
+ * local backend device name, that table digest, and the payload-byte sum.
+ * Outputs are lower-case `sha256:<64 hex>` strings. Manifest estimates and
+ * incomplete/malformed inventories fail closed. These helpers only prepare
+ * the contract; the coordinator still refuses Engram launch until the engine
+ * capability and residency evidence are promoted. */
+#define IDLETOKEN_ENGRAM_DIGEST_CAP 72
+int idletoken_engram_table_digest(
+        const idletoken_llm_model_size *model,
+        char out[IDLETOKEN_ENGRAM_DIGEST_CAP],
+        char *why, size_t why_cap);
+int idletoken_engram_plan_digest(
+        const idletoken_llm_model_size *model,
+        const char *placement, const char *device,
+        char out[IDLETOKEN_ENGRAM_DIGEST_CAP],
+        char *why, size_t why_cap);
+
 /* Resolve a remote split asset name against the actual local first shard,
  * preserving the client's model-specific filename prefix. */
 int idletoken_mtp_draft_shard_path(const char *first_path, const char *remote_part,

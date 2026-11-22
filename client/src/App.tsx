@@ -4,7 +4,8 @@ import { getResourceProvider } from "./provider";
 import { getEngineProvider, type EngineLogLine, type EngineStatus } from "./provider/engine";
 import type { NodeSnapshot, ClusterState } from "./types";
 import { HW_OK, HW_NO_GPU, HW_CC_TOO_LOW, HW_DRIVER_TOO_OLD, HW_VRAM_TOO_SMALL, HW_GPU_UNSUPPORTED, HW_MACOS_SEALED } from "./types";
-import { getModel, getManifest, estimateClusterCapacity, poolVram, poolRam, clusterCapacityVerdict, hybridRequirements, isMoeModel, moeRamExpertBudget, pickBestFittingModel, backendOfOs, plannerNodesSpec, type ModelSpec, type MoeLayoutBudget, type PlannerPlan, type ClusterCapacityVerdict } from "./models";
+import { getModel, getManifest, getVariant, estimateClusterCapacity, poolVram, poolRam, clusterCapacityVerdict, hybridRequirements, isMoeModel, moeRamExpertBudget, pickBestFittingModel, backendOfOs, plannerNodesSpec, plannerRefusalTelemetryComplete, resourceCardRamPools, type ModelSpec, type MoeLayoutBudget, type PlannerPlan, type ClusterCapacityVerdict } from "./models";
+import { plannerBackendForRoster } from "./plannerBackend";
 import { fetchWeights, onFetchProgress, defaultModelDir, cancelFetch, resolveDownload, mmprojLocalPath, targetLocalName, weightsState, verifyWeights, isWeightsCancelled, type DownloadTarget, resolveLocalModelAssets, prepareModelAssets, mtpDraftLocalPath, type LocalModelAsset } from "./weights";
 import { loadSettings, saveSettings, settingsWerePersisted, effectiveCaps, runtimeResourceBudget, effectiveCtx, engineTuning, overflowTuning, autoUiScale, contextTiersFor, type AppSettings, type ContextTier, type RuntimeResourceBudget, type Tier } from "./settings";
 import { getAuthProvider, type Session } from "./auth";
@@ -187,6 +188,9 @@ interface ModelLayoutJson {
   n_expert: number;
   n_expert_used: number;
   expert_bytes_complete: boolean;
+  engram_table_bytes_total?: number;
+  engram_table_bytes_complete?: boolean;
+  engram_table_bytes_estimated?: boolean;
 }
 
 interface PlanJson {
@@ -194,11 +198,21 @@ interface PlanJson {
   mode: number;
   hybrid: boolean;
   n_cpu_moe: number;
+  requirements_complete?: boolean;
   gpu_need: number;
   ram_need: number;
   budget_gpu_need?: number;
   budget_ram_need?: number;
+  budget_owner_expert_ram_need?: number;
+  budget_coordinator_host_ram_need?: number;
   expert_layout_exact: boolean;
+  engram_table_bytes?: number;
+  engram_host_ram_bytes?: number;
+  engram_table_local?: boolean;
+  engram_table_host?: boolean;
+  engram_table_bytes_complete?: boolean;
+  engram_table_bytes_estimated?: boolean;
+  estimated?: boolean;
   nodes: { index: number; label: string; gpu: number; ram: number; vram_usable: number }[];
   why: string;
 }
@@ -208,8 +222,8 @@ const planCache = new Map<string, Promise<PlannerPlan>>();
 /** Ask the shipped planner. Cached on the exact question, because the card
  *  re-renders while a resource slider moves and each miss forks a sidecar. */
 function loadPlan(modelId: string, quant: string, ggufPath: string, ctx: number,
-                  nodesSpec: string): Promise<PlannerPlan> {
-  const key = `${modelId}\n${quant}\n${ggufPath}\n${ctx}\n${nodesSpec}`;
+                  nodesSpec: string, fileRevision = 0): Promise<PlannerPlan> {
+  const key = `${modelId}\n${quant}\n${ggufPath}\n${fileRevision}\n${ctx}\n${nodesSpec}`;
   const cached = planCache.get(key);
   if (cached) return cached;
   const pending = import("@tauri-apps/api/core")
@@ -221,11 +235,23 @@ function loadPlan(modelId: string, quant: string, ggufPath: string, ctx: number,
       mode: r.mode,
       hybrid: r.hybrid,
       nCpuMoe: r.n_cpu_moe,
+      // Fail closed across a rolling sidecar update. In particular, a native
+      // REFUSE with a zero-filled need is not proof of a zero-byte shortfall.
+      requirementsComplete: r.requirements_complete === true,
       gpuNeedBytes: r.gpu_need,
       ramNeedBytes: r.ram_need,
       budgetGpuNeedBytes: r.budget_gpu_need ?? r.gpu_need,
       budgetRamNeedBytes: r.budget_ram_need ?? r.ram_need,
+      budgetOwnerExpertRamNeedBytes: r.budget_owner_expert_ram_need,
+      budgetCoordinatorHostRamNeedBytes: r.budget_coordinator_host_ram_need,
       expertLayoutExact: r.expert_layout_exact,
+      engramTableBytes: r.engram_table_bytes ?? 0,
+      engramHostRamBytes: r.engram_host_ram_bytes ?? 0,
+      engramTableLocal: r.engram_table_local ?? false,
+      engramTableHost: r.engram_table_host ?? false,
+      engramLayoutExact: r.engram_table_bytes_complete ?? false,
+      engramLayoutEstimated: r.engram_table_bytes_estimated ?? false,
+      estimated: r.estimated ?? false,
       nodes: (r.nodes ?? []).map((n) => ({
         index: n.index, label: n.label, gpu: n.gpu, ram: n.ram,
         vramUsable: n.vram_usable,
@@ -248,7 +274,7 @@ function loadPlan(modelId: string, quant: string, ggufPath: string, ctx: number,
  * "the card cannot say fits while the buttons point the other way"). Both call
  * this, and identical questions share one answer through `planCache`. */
 function usePlan(modelId: string, quant: string, ggufPath: string, ctx: number,
-                 nodesSpec: string): [PlannerPlan | null, "idle" | "loading" | "error"] {
+                 nodesSpec: string, fileRevision = 0): [PlannerPlan | null, "idle" | "loading" | "error"] {
   const [plan, setPlan] = useState<PlannerPlan | null>(null);
   const [state, setState] = useState<"idle" | "loading" | "error">("idle");
   useEffect(() => {
@@ -257,19 +283,20 @@ function usePlan(modelId: string, quant: string, ggufPath: string, ctx: number,
     if (!inTauri()) { setState("idle"); return () => { live = false; }; }
     setState("loading");
     const timer = setTimeout(() => {
-      loadPlan(modelId, quant, ggufPath, ctx, nodesSpec)
+      loadPlan(modelId, quant, ggufPath, ctx, nodesSpec, fileRevision)
         .then((p) => { if (live) { setPlan(p); setState("idle"); } })
         .catch(() => { if (live) setState("error"); });
     }, 150);   /* a slider drag must not fork a sidecar per frame */
     return () => { live = false; clearTimeout(timer); };
-  }, [modelId, quant, ggufPath, ctx, nodesSpec]);
+  }, [modelId, quant, ggufPath, ctx, nodesSpec, fileRevision]);
   return [plan, state];
 }
 
 const modelLayoutCache = new Map<string, Promise<MoeLayoutBudget>>();
 
-function loadMoeLayout(modelId: string, quant: string, ggufPath: string): Promise<MoeLayoutBudget> {
-  const key = `${modelId}\n${quant}\n${ggufPath}`;
+function loadMoeLayout(modelId: string, quant: string, ggufPath: string,
+                       fileRevision = 0): Promise<MoeLayoutBudget> {
+  const key = `${modelId}\n${quant}\n${ggufPath}\n${fileRevision}`;
   const cached = modelLayoutCache.get(key);
   if (cached) return cached;
   const pending = import("@tauri-apps/api/core")
@@ -283,6 +310,9 @@ function loadMoeLayout(modelId: string, quant: string, ggufPath: string): Promis
       nExpert: r.n_expert,
       nExpertUsed: r.n_expert_used,
       complete: r.expert_bytes_complete,
+      engramTableBytes: r.engram_table_bytes_total ?? 0,
+      engramComplete: r.engram_table_bytes_complete ?? false,
+      engramEstimated: r.engram_table_bytes_estimated ?? false,
     }))
     .catch((error) => {
       modelLayoutCache.delete(key);
@@ -320,17 +350,29 @@ function NodeCapacityCard(props: {
         unifiedMemory: s.unified_memory,
       }
     : peer), [props.peers, props.budget, s.unified_memory]);
+  /* The native planner defines node zero as the coordinator. Roster order is
+   * not an allocation contract, so make that identity explicit before
+   * serialising memory. This is security-relevant for Engram: worker RAM must
+   * never be mistaken for the coordinator-local Host pool. */
+  const plannerPeers = useMemo(() => {
+    const coordinator = peers.findIndex((peer) => peer.role === "coordinator");
+    if (coordinator < 0) return [];
+    if (coordinator === 0) return peers;
+    return [peers[coordinator], ...peers.slice(0, coordinator),
+      ...peers.slice(coordinator + 1)];
+  }, [peers]);
   // Paired: total the runtime budget each machine published and answer for the
   // CLUSTER. Before pairing, use this machine's settings-capped budget.
   const pool = useMemo(() => poolVram(peers), [peers]);
   const clustered = peers.length > 1;
   const isMoe = isMoeModel(props.model.id);
+  const engramTableBytes = getVariant(props.model.id, props.quant)?.engram_table_bytes ?? 0;
   // A MoE model may keep routed experts in node-local RAM. Each member first
   // applies its own hard gates (including Windows' WDDM page-lock ceiling),
   // then the UI adds those already-capped contributions. Zero for dense
   // models and unified memory — see moeRamExpertBudget. The deploy buttons
   // read the same budget through the same function.
-  const ramPool = useMemo(() => poolRam(peers), [peers]);
+  const ramPool = useMemo(() => poolRam(plannerPeers), [plannerPeers]);
   /* A pre-fix Windows sidecar does not report the WDDM-aware field. Do not
    * silently fall back to all free RAM there: that is precisely the optimistic
    * estimate this fix removes. Non-Windows builds have no WDDM ceiling and may
@@ -341,31 +383,45 @@ function NodeCapacityCard(props: {
     : moeRamExpertBudget(props.model.id, props.budget.ram_expert_usable,
                          s.unified_memory);
   // Backend matters: GLM-5.2's measured workspace is 1.50 GiB on CUDA and
-  // 33.25 GiB on Metal. Passing the machine's own OS keeps this card and the
-  // deploy buttons reading the same number.
+  // 33.25 GiB on Metal. A roster currently does not report remote backends,
+  // so a cluster cannot copy this machine's OS onto every peer. UNKNOWN makes
+  // both the preview and native planner take their conservative/missing path.
+  const localBackend = backendOfOs(s.os);
+  const plannerBackend = clustered
+    ? plannerBackendForRoster(localBackend, plannerPeers)
+    : localBackend;
   const gpuAvailable = clustered ? pool.bytes : props.budget.vram_usable;
   const estimateMem = { vram_usable: gpuAvailable };
   const gpuCap = estimateClusterCapacity(props.model, estimateMem, props.tier.ctx,
                                          props.nNodes, props.quant,
-                                         backendOfOs(s.os), 0);
-  const gpuOnly = gpuAvailable >= gpuCap.needBytes;
+                                         plannerBackend, 0);
+  const gpuOnly = gpuCap.workspaceComplete && gpuAvailable >= gpuCap.needBytes;
   /* The planner answers for exactly the roster the user is looking at: this
    * machine alone on the single-machine card, every member on the cluster one.
    * Its numbers replace the TypeScript estimate that used to live here — see
    * PlannerPlan in models.ts for what that estimate got wrong. The estimate
    * survives only as the browser-mode fallback below, where no sidecar exists. */
-  const nodesSpec = useMemo(
-    () => plannerNodesSpec(clustered ? peers : [{
+  const plannerMemoryNodes = useMemo(
+    () => clustered ? plannerPeers : [{
       vramFree: props.budget.vram_usable,
       ramFree: props.budget.ram_usable,
       ramExpertFree: props.budget.ram_expert_usable,
       unifiedMemory: s.unified_memory,
-    }], backendOfOs(s.os),
-    clustered ? peers.map((p) => p.hostname) : [s.hostname]),
-    [clustered, peers, props.budget, s.unified_memory, s.os, s.hostname]);
-  const planGguf = props.weights?.needs ? "" : (props.weights?.path ?? "");
+    }],
+    [clustered, plannerPeers, props.budget, s.unified_memory]);
+  const nodesSpec = useMemo(
+    () => plannerNodesSpec(plannerMemoryNodes, plannerBackend,
+      clustered ? plannerPeers.map((p) => p.hostname) : [s.hostname]),
+    [plannerMemoryNodes, plannerBackend, clustered, plannerPeers, s.hostname]);
+  // Only a verified file may influence exact placement. A complete but
+  // unverified same-path repair must stay on the manifest/unknown path until
+  // the integrity probe publishes a new generation.
+  const planGguf = props.weights?.needs || props.weights?.needsVerify
+    ? "" : (props.weights?.path ?? "");
   const [plan, planState] = usePlan(props.model.id, props.quant, planGguf,
-                                    props.tier.ctx, nodesSpec);
+                                    props.tier.ctx, nodesSpec,
+                                    props.weights?.probeRevision ?? 0);
+  const planRequirementsComplete = plan?.requirementsComplete === true;
 
   // Mode follows the selected resource path, not the architecture label. An
   // MTP can also need coordinator Host workspace with GPU_ONLY weights.
@@ -389,11 +445,39 @@ function NodeCapacityCard(props: {
   const refusedHybrid = plan !== null && plan.kind === 2 && isMoe &&
     ramExpert > 0 && (clustered || !s.unified_memory);
   const hybridMode = plan ? plan.mode === 2 || refusedHybrid : estimateHybridMode;
-  const showRam = hybridMode || (plan?.budgetRamNeedBytes ?? 0) > 0;
-  // A dense MTP draft's Host buffers exist only on the coordinator. Remote
-  // members' spare RAM cannot satisfy that allocation.
-  const ramAvailable = hybridMode ? ramExpert : props.budget.ram_usable;
-  const localRamAvailable = hybridMode ? localRamExpert : props.budget.ram_usable;
+  /* The native planner maximizes these independently across product contexts.
+   * Do not reconstruct them from budgetRamNeedBytes: that aggregate maximum
+   * can come from a different context than either component. */
+  const planOwnerRamNeed = planRequirementsComplete
+    ? plan?.budgetOwnerExpertRamNeedBytes : undefined;
+  const planCoordinatorHostRamNeed = planRequirementsComplete
+    ? plan?.budgetCoordinatorHostRamNeedBytes : undefined;
+  const ramComponentsKnown = Number.isSafeInteger(planOwnerRamNeed) &&
+    Number.isSafeInteger(planCoordinatorHostRamNeed) &&
+    (planOwnerRamNeed ?? -1) >= 0 &&
+    (planCoordinatorHostRamNeed ?? -1) >= 0 &&
+    (planOwnerRamNeed ?? 0) + (planCoordinatorHostRamNeed ?? 0) >=
+      (plan?.ramNeedBytes ?? 0);
+  const ramPools = useMemo(
+    () => resourceCardRamPools(plannerMemoryNodes, 0,
+      planCoordinatorHostRamNeed ?? 0),
+    [plannerMemoryNodes, planCoordinatorHostRamNeed]);
+  const showCoordinatorHostRam = (planCoordinatorHostRamNeed ?? 0) > 0;
+  const showOwnerRam = plan
+    ? (planOwnerRamNeed ?? 0) > 0 ||
+      (!ramComponentsKnown && plan.ramNeedBytes > 0 && isMoe)
+    : isMoe && hybridMode;
+  const showRam = showOwnerRam || showCoordinatorHostRam;
+  const ramAvailable = ramPools.expertRamBytes;
+  // MTP Host and Engram Host share one physical coordinator RAM gate. Remote
+  // members' spare RAM cannot satisfy either allocation.
+  const coordinatorHostRamAvailable = ramPools.coordinatorRamBytes;
+  const localIsCoordinator = !clustered ||
+    peers.find((peer) => peer.self)?.role === "coordinator";
+  const localRamAvailable = showOwnerRam
+    ? Math.min(localRamExpert, Math.max(0, props.budget.ram_usable -
+        (localIsCoordinator ? (planCoordinatorHostRamNeed ?? 0) : 0)))
+    : props.budget.ram_usable;
   const [cpuName, setCpuName] = useState("");
   useEffect(() => {
     let live = true;
@@ -414,12 +498,14 @@ function NodeCapacityCard(props: {
   useEffect(() => {
     let live = true;
     setMoeLayout(null);
-    if (!hybridMode || props.weights?.needs || !props.weights?.path || !inTauri()) {
+    if (!hybridMode || props.weights?.needs || props.weights?.needsVerify ||
+        !props.weights?.path || !inTauri()) {
       setLayoutState("waiting");
       return () => { live = false; };
     }
     setLayoutState("loading");
-    loadMoeLayout(props.model.id, props.quant, props.weights.path)
+    loadMoeLayout(props.model.id, props.quant, props.weights.path,
+                  props.weights.probeRevision ?? 0)
       .then((layout) => {
         if (!live) return;
         setMoeLayout(layout.complete ? layout : null);
@@ -429,7 +515,8 @@ function NodeCapacityCard(props: {
         if (live) setLayoutState("error");
       });
     return () => { live = false; };
-  }, [hybridMode, props.model.id, props.quant, props.weights?.needs, props.weights?.path]);
+  }, [hybridMode, props.model.id, props.quant, props.weights?.needs,
+    props.weights?.needsVerify, props.weights?.path, props.weights?.probeRevision]);
   /* Display the planner's reservation ENVELOPE, not the exact placement's
    * instantaneous occupancy. Hybrid may move more experts to RAM at a larger
    * context, so exact GPU occupancy can legitimately fall (the reported Qwen
@@ -437,10 +524,18 @@ function NodeCapacityCard(props: {
    * "minimum required" made the product ladder look backwards. The envelope
    * is the component-wise maximum across every smaller/equal product context
    * at the selected precision; runtime admission still uses the exact plan. */
-  const planGpuNeed = plan?.budgetGpuNeedBytes;
-  const planRamNeed = plan?.budgetRamNeedBytes;
-  const hybridNeed = hybridMode ? hybridRequirements(gpuCap.needBytes, moeLayout) : null;
-  const estimateVerdict: ClusterCapacityVerdict = !hybridMode
+  const planGpuNeed = planRequirementsComplete
+    ? plan?.budgetGpuNeedBytes : undefined;
+  const planRamNeed = planOwnerRamNeed;
+  const hybridNeed = hybridMode && gpuCap.workspaceComplete &&
+    (!plan || planRequirementsComplete)
+    ? hybridRequirements(gpuCap.needBytes, moeLayout) : null;
+  /* The browser fallback sees only aggregate pools. It cannot prove that an
+   * Engram table fits the coordinator's physical GPU/RAM, so it must remain
+   * unknown until the native per-node planner answers. */
+  const estimateVerdict: ClusterCapacityVerdict = !gpuCap.workspaceComplete || engramTableBytes > 0
+    ? "unknown"
+    : !hybridMode
     ? clustered
       ? clusterCapacityVerdict(gpuCap.needBytes, gpuAvailable, 0, false,
                                pool.complete, true)
@@ -450,8 +545,14 @@ function NodeCapacityCard(props: {
       : gpuAvailable < hybridNeed.vramNeedBytes || ramExpert < hybridNeed.ramNeedBytes
         ? "short"
         : clustered ? "hybrid-check" : "fits";
+  const refusedTelemetryComplete = plan
+    ? plannerRefusalTelemetryComplete(plan,
+      clustered ? pool.complete : true, ramPools)
+    : false;
   const pooledVerdict: ClusterCapacityVerdict = plan
-    ? (plan.kind === 2 ? "short" : "fits")
+    ? (plan.kind === 2
+      ? refusedTelemetryComplete ? "short" : "unknown"
+      : "fits")
     : planState === "loading" || planState === "error"
       ? "unknown"
       : estimateVerdict;
@@ -508,17 +609,20 @@ function NodeCapacityCard(props: {
   // Each physical pool gets its own coverage bar. Combining both ratios into
   // one bar hid which resource was tight and made RAM look interchangeable
   // with VRAM; Hybrid admission deliberately treats them as separate gates.
-  const gpuNeedBytes = planGpuNeed !== undefined
-    ? planGpuNeed
-    : hybridMode ? hybridNeed?.vramNeedBytes : gpuCap.needBytes;
-  const ramNeedBytes = planRamNeed !== undefined
-    ? planRamNeed
+  const gpuNeedBytes = plan
+    ? planRequirementsComplete ? planGpuNeed : undefined
+    : !gpuCap.workspaceComplete ? undefined
+      : hybridMode ? hybridNeed?.vramNeedBytes : gpuCap.needBytes;
+  const ramNeedBytes = plan
+    ? planRequirementsComplete ? planRamNeed : undefined
     : hybridMode ? hybridNeed?.ramNeedBytes : undefined;
   const coverageLayers = (have: number, need?: number) => need && need > 0
     ? Math.floor(total * Math.min(1, have / need))
     : 0;
   const gpuVisibleLayers = coverageLayers(gpuAvailable, gpuNeedBytes);
   const ramVisibleLayers = coverageLayers(ramAvailable, ramNeedBytes);
+  const coordinatorHostRamVisibleLayers = coverageLayers(
+    coordinatorHostRamAvailable, planCoordinatorHostRamNeed);
   /* Each figure is marked short by ITS OWN pool, not by the plan's verdict.
    * Painting both amber whenever anything was short undid what the two rows
    * are for: on the machine that prompted this, video memory covered its
@@ -528,14 +632,17 @@ function NodeCapacityCard(props: {
   const gpuOver = gpuNeedBytes !== undefined && gpuAvailable < gpuNeedBytes;
   const ramOver = ramNeedBytes !== undefined && ramNeedBytes > 0 &&
     ramAvailable < ramNeedBytes;
+  const coordinatorHostRamOver = (planCoordinatorHostRamNeed ?? 0) > 0 &&
+    coordinatorHostRamAvailable < (planCoordinatorHostRamNeed ?? 0);
   /* A refusal neither bar explains is the SPLIT: machines can hold the bytes
    * between them and still have no boundary that works (layer 0 is pinned, a
    * layer's experts may only use its owner's RAM). Marking both then is
    * honest — leaving a card that reads "everything fits" under a "not enough"
    * verdict is not. */
-  const splitShort = short && !gpuOver && !ramOver;
+  const splitShort = short && !gpuOver && !ramOver && !coordinatorHostRamOver;
   const gpuShort = gpuOver || splitShort;
   const ramShort = ramOver || splitShort;
+  const coordinatorHostRamShort = coordinatorHostRamOver || splitShort;
   // Hardware floor: the engine decided, the UI only renders the verdict. A
   // blocked machine must SAY SO up front — otherwise the card looks healthy and
   // the failure surfaces much later as a mock fallback or garbage tokens.
@@ -577,8 +684,8 @@ function NodeCapacityCard(props: {
             <span className="track__used" style={{ width: `${pct(topReservedBytes, s.vram_total)}%` }} />
           </div>
         </div>
-        {/* Hybrid experts and discrete-coordinator MTP Host workspace each
-            use system RAM. Unified memory is already in the first pool. */}
+        {/* Hybrid experts and discrete-coordinator Host allocations (MTP and
+            Engram) use system RAM. Unified memory is already in the first pool. */}
         {hybridMode ? (
           <div className="nstat nstat--cpu">
             <span className="nstat__k">{t("node.cpu")}</span>
@@ -618,6 +725,8 @@ function NodeCapacityCard(props: {
                 <strong className={gpuShort ? "capacity__gap" : ""}>
                   {planGpuNeed !== undefined
                     ? `${GiBNeed(planGpuNeed)} GiB`
+                    : !gpuCap.workspaceComplete
+                      ? "—"
                     : hybridMode
                       ? hybridNeed ? `${GiBNeed(hybridNeed.vramNeedBytes)} GiB` : "—"
                       : inTauri() ? "—" : `${GiBNeed(gpuCap.needBytes)} GiB`}
@@ -630,7 +739,7 @@ function NodeCapacityCard(props: {
               ))}
             </div>
           </div>
-          {showRam ? (
+          {showOwnerRam ? (
             <div className="capacity__resource">
               <span className="capacity__resource-kind">{t("node.ram")}</span>
               <div className="capacity__resource-stats">
@@ -654,6 +763,28 @@ function NodeCapacityCard(props: {
               </div>
             </div>
           ) : null}
+          {showCoordinatorHostRam ? (
+            <div className="capacity__resource">
+              <span className="capacity__resource-kind">{t("capacity.coordinatorRam")}</span>
+              <div className="capacity__resource-stats">
+                <span className="capacity__resource-stat">
+                  <span>{t("capacity.available")}</span>
+                  <strong>{GiBHave(coordinatorHostRamAvailable)} GiB</strong>
+                </span>
+                <span className="capacity__resource-stat">
+                  <span>{t("capacity.reserveBudget")}</span>
+                  <strong className={coordinatorHostRamShort ? "capacity__gap" : ""}>
+                    {`${GiBNeed(planCoordinatorHostRamNeed ?? 0)} GiB`}
+                  </strong>
+                </span>
+              </div>
+              <div className="spine capacity__spine" role="img" aria-label={`${t("capacity.coordinatorRam")} · ${t("capacity.available")} ${GiBHave(coordinatorHostRamAvailable)} GiB · ${t("capacity.reserveBudget")} ${GiBNeed(planCoordinatorHostRamNeed ?? 0)} GiB`}>
+                {ticks.map((_, i) => (
+                  <span key={i} className={`tick${i < coordinatorHostRamVisibleLayers ? " tick--on" : ""}`} />
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
         {/* The bars are the quickest thing on this card to read; one short line
             below them names the combined outcome.
@@ -665,7 +796,7 @@ function NodeCapacityCard(props: {
           {/* "We cannot tell yet" applies to the ESTIMATE's inputs only. Once
               the planner has answered, it has answered — a missing local GGUF
               layout must not blank a verdict that no longer depends on it. */}
-          {hybridMode && !ramNeedBytes
+          {showOwnerRam && !ramNeedBytes
             ? t(layoutState === "loading" ? "spine.hybridReading"
               : props.weights?.needs ? "spine.hybridDownload"
               : "spine.hybridUnavailable")
@@ -1527,9 +1658,11 @@ function Dashboard(props: {
     unifiedMemory: s.unified_memory,
   }], backendOfOs(s.os), [s.hostname]),
   [props.budget, s.unified_memory, s.os, s.hostname]);
-  const localPlanGguf = props.weights?.needs ? "" : (props.weights?.path ?? "");
+  const localPlanGguf = props.weights?.needs || props.weights?.needsVerify
+    ? "" : (props.weights?.path ?? "");
   const [localPlan] = usePlan(props.model.id, props.quant, localPlanGguf,
-                              props.tier.ctx, localNodesSpec);
+                              props.tier.ctx, localNodesSpec,
+                              props.weights?.probeRevision ?? 0);
   const preferLocal = localPlan?.kind === 0;
   // The generic refusal surface (D2): whatever sentence the engine sent
   // through the JOIN_REFUSED / exit-3 channel, verbatim, where the user is
@@ -1705,6 +1838,7 @@ export default function App() {
   const bundleTasks = useRef(new Map<string, Promise<string>>());
   const bundleCancels = useRef(new Map<string, { cancelled: boolean }>());
   const weightsProbeSeq = useRef(0);
+  const [weightsProbeRevision, setWeightsProbeRevision] = useState(0);
   const [needsWeights, setNeedsWeights] = useState(false);
   // Bytes of an unfinished copy on disk. The download resumes from it, so this
   // is the difference between "4.7 GB to fetch" and "600 MB to go".
@@ -1742,6 +1876,9 @@ export default function App() {
       setSelFile(main?.target.file ?? "");
       setMmprojPath(assets.find(a => a.kind === "vision" && a.verified)?.path ?? "");
       setMtpDraftPath(assets.find(a => a.kind === "mtp" && a.verified)?.path ?? "");
+      planCache.clear();
+      modelLayoutCache.clear();
+      setWeightsProbeRevision((revision) => revision + 1);
     } catch {
       if (seq !== weightsProbeSeq.current) return;
       setLocalAssets([]);
@@ -1750,6 +1887,9 @@ export default function App() {
       setPartialBytes(0);
       setMmprojPath("");
       setMtpDraftPath("");
+      planCache.clear();
+      modelLayoutCache.clear();
+      setWeightsProbeRevision((revision) => revision + 1);
     }
   }, [settings.modelDir, settings.modelId, settings.quant]);
 
@@ -2099,6 +2239,7 @@ export default function App() {
       assetsNeed: dependenciesMissing && !needsWeights,
       needsVerify,
       path: weightsPath,
+      probeRevision: weightsProbeRevision,
       dl: active ?? (busy ? { have: 0, total: 0, phase: "verifying" } : null),
       partialBytes,
       lastError: files.map(file => dlErrors[file]).find(Boolean) ?? null,
@@ -2112,7 +2253,8 @@ export default function App() {
       },
     };
   }, [settings.modelDir, settings.modelId, settings.quant, localAssets, dls, dlErrors,
-    bundleBusy, needsWeights, weightsPath, partialBytes, prepareWeights, reportWeightsError,
+    bundleBusy, needsWeights, weightsPath, weightsProbeRevision, partialBytes,
+    prepareWeights, reportWeightsError,
     cancelDownloadFor]);
 
   /**

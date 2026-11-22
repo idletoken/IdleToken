@@ -35,6 +35,7 @@ import os
 import struct
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # `HF_ENDPOINT` is the same variable huggingface_hub itself honours, so a mirror
@@ -44,7 +45,8 @@ import urllib.request
 # slashes are stripped so both spellings work.
 HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
 HF_API = HF_ENDPOINT + "/api/models/{repo}?blobs=true"
-HF_FILE = HF_ENDPOINT + "/{repo}/resolve/main/{name}"
+HF_API_REV = HF_ENDPOINT + "/api/models/{repo}/revision/{revision}?blobs=true"
+HF_FILE = HF_ENDPOINT + "/{repo}/resolve/{revision}/{name}"
 
 # GGUF metadata value types, and how many bytes the fixed-width ones take.
 FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
@@ -189,7 +191,7 @@ def parse_header(buf, keep_kv=False):
     return tensors, data_start, kv
 
 
-def fetch_header(repo, name, keep_kv=False, first=16 << 20):
+def fetch_header(repo, name, keep_kv=False, first=16 << 20, revision="main"):
     """-> (tensors, data_start, kv), growing the Range request until it fits.
 
     `first` is the initial probe size. 16 MiB suits a model's part 1, whose
@@ -200,7 +202,11 @@ def fetch_header(repo, name, keep_kv=False, first=16 << 20):
     """
     want = first
     while True:
-        buf = http_get(HF_FILE.format(repo=repo, name=name), (0, want - 1))
+        buf = http_get(HF_FILE.format(
+            repo=repo,
+            revision=urllib.parse.quote(revision, safe=""),
+            name=urllib.parse.quote(name),
+        ), (0, want - 1))
         try:
             return parse_header(buf, keep_kv=keep_kv)
         except Short:
@@ -237,17 +243,80 @@ def expert_layer_of(tname):
     return None
 
 
-def measure(repo, name, file_size, first=16 << 20):
-    """-> (layer_bytes, shared_bytes, data_start, experts, max_expert_tensor).
+def engram_table_layer_of(tname):
+    """The block index if this is a DeepSeek V4.1 Engram lookup table.
 
-    `expert_bytes_per_layer` maps block index -> routed-expert bytes in THIS
-    file. A split set is summed by the caller, because a model's experts are
-    spread across its parts.
+    Only ``engram_embd.weight`` is the large token-derived lookup table that
+    must stay on the coordinator host. The small Engram Q/K/WKV projections
+    are normal block compute weights and remain on the owning GPU. Keeping the
+    match exact prevents a future Engram tensor from silently becoming an
+    unpriced host offload.
     """
-    tensors, data_start, _ = fetch_header(repo, name, first=first)
+    if not tname.startswith("blk."):
+        return None
+    rest = tname[4:]
+    num, sep, tail = rest.partition(".")
+    if (not sep or not num or any(ch < "0" or ch > "9" for ch in num)
+            or tail != "engram_embd.weight"):
+        return None
+    # This spelling is part of the managed-engine digest contract. Normalizing
+    # blk.01 to blk.1 would let the product hash a different tensor name from
+    # the engine. Match the C scanner's uint32 canonical-decimal parser.
+    if len(num) > 1 and num[0] == "0":
+        raise ValueError(
+            f"noncanonical Engram table layer spelling in {tname!r}")
+    layer = int(num)
+    if layer > 0xFFFFFFFF:
+        raise ValueError(f"Engram table layer overflows uint32 in {tname!r}")
+    return layer
+
+
+def _record_engram_table(tables, layer, size, source):
+    """Record exactly one lookup table for a backbone layer.
+
+    Split GGUFs may cut a routed-expert block between files, so expert bytes
+    are summed by layer. Engram is different: the canonical contract names one
+    complete ``blk.N.engram_embd.weight`` tensor per layer. Seeing that layer
+    twice is a duplicate table, never two fragments to normalize and sum.
+    """
+    if layer in tables:
+        raise ValueError(
+            f"duplicate Engram lookup table for layer {layer} in {source}")
+    tables[layer] = size
+
+
+def selftest():
+    assert engram_table_layer_of("blk.0.engram_embd.weight") == 0
+    assert engram_table_layer_of(
+        "blk.4294967295.engram_embd.weight") == 0xFFFFFFFF
+    assert engram_table_layer_of("blk.+1.engram_embd.weight") is None
+    assert engram_table_layer_of("blk.1.engram_q.weight") is None
+    for bad in ("blk.01.engram_embd.weight",
+                "blk.4294967296.engram_embd.weight"):
+        try:
+            engram_table_layer_of(bad)
+        except ValueError:
+            pass
+        else:
+            raise SystemExit(f"selftest: noncanonical table {bad!r} was accepted")
+    tables = {}
+    _record_engram_table(tables, 7, 10, "part 1")
+    try:
+        _record_engram_table(tables, 7, 20, "part 2")
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("selftest: duplicate Engram layer was summed")
+    print("MEASURE_GGUF_SELFTEST_OK")
+
+
+def _measure_all(repo, name, file_size, first=16 << 20, revision="main"):
+    tensors, data_start, _ = fetch_header(
+        repo, name, first=first, revision=revision)
     tensors.sort(key=lambda t: t[2])
     layer = shared = 0
     experts = {}
+    engram_tables = {}
     max_expert_tensor = 0
     for i, (tname, _dims, off) in enumerate(tensors):
         end = tensors[i + 1][2] if i + 1 < len(tensors) else file_size - data_start
@@ -265,6 +334,12 @@ def measure(repo, name, file_size, first=16 << 20):
                 # divided out of the layer total (gate_up-fused models would
                 # make any such division wrong by 1.5x).
                 max_expert_tensor = max(max_expert_tensor, size)
+            try:
+                el = engram_table_layer_of(tname)
+                if el is not None:
+                    _record_engram_table(engram_tables, el, size, name)
+            except ValueError as exc:
+                raise SystemExit(f"{name}: {exc}") from exc
         else:
             shared += size
     # A split set's part 1 is sometimes metadata only (unsloth ships
@@ -277,17 +352,29 @@ def measure(repo, name, file_size, first=16 << 20):
         if layer or shared:
             raise SystemExit(f"{name}: no tensor directory but {layer + shared} "
                              f"bytes were attributed — refusing to guess")
-        return layer, shared, data_start, experts, max_expert_tensor
+        return layer, shared, data_start, experts, max_expert_tensor, engram_tables
     # The contract that makes the result trustworthy. Never downgrade to a warning.
     if layer + shared + data_start != file_size:
         raise SystemExit(
             f"{name}: self-check FAILED — layer({layer}) + shared({shared}) + "
             f"header({data_start}) = {layer + shared + data_start} != file_size({file_size})"
         )
+    return layer, shared, data_start, experts, max_expert_tensor, engram_tables
+
+
+def measure(repo, name, file_size, first=16 << 20, revision="main"):
+    """-> (layer_bytes, shared_bytes, data_start, experts, max_expert_tensor).
+
+    `expert_bytes_per_layer` maps block index -> routed-expert bytes in THIS
+    file. A split set is summed by the caller, because a model's experts are
+    spread across its parts.
+    """
+    layer, shared, data_start, experts, max_expert_tensor, _engram = _measure_all(
+        repo, name, file_size, first=first, revision=revision)
     return layer, shared, data_start, experts, max_expert_tensor
 
 
-def dump_meta(repo, name):
+def dump_meta(repo, name, revision="main"):
     """Print a GGUF's metadata and its tensor shapes, one Range request.
 
     Onboarding a model needs facts the byte totals do not carry: which
@@ -296,7 +383,8 @@ def dump_meta(repo, name):
     and whether extra blocks (a NextN/MTP draft head, a vision tower) are baked
     into the same file or shipped separately.
     """
-    tensors, data_start, kv = fetch_header(repo, name, keep_kv=True)
+    tensors, data_start, kv = fetch_header(
+        repo, name, keep_kv=True, revision=revision)
     print(f"# {repo}/{name}")
     print(f"# {len(kv)} metadata keys, {len(tensors)} tensors, data starts at {data_start:,}")
     for k in sorted(kv):
@@ -317,20 +405,35 @@ def dump_meta(repo, name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("repo", help="HF repo, e.g. unsloth/Qwen3.5-4B-GGUF")
+    ap.add_argument("repo", nargs="?",
+                    help="HF repo, e.g. unsloth/Qwen3.5-4B-GGUF")
     ap.add_argument("quants", nargs="*", help="quant names to measure, e.g. Q5_K_M Q6_K")
     ap.add_argument("--all-files", action="store_true", help="measure every .gguf in the repo")
     ap.add_argument("--json", action="store_true", help="emit manifest-shaped variant objects")
     ap.add_argument("--meta", metavar="FILE",
                     help="dump one file's GGUF metadata and tensor shapes instead of "
                          "measuring (the arch / layer counts a new manifest needs)")
+    ap.add_argument("--revision", default="main",
+                    help="immutable HF revision/commit to inspect (default: main)")
+    ap.add_argument("--selftest", action="store_true",
+                    help="run canonical Engram-name and duplicate-table checks")
     args = ap.parse_args()
 
+    if args.selftest:
+        selftest()
+        return
+    if not args.repo:
+        ap.error("repo is required unless --selftest is used")
+
     if args.meta:
-        dump_meta(args.repo, args.meta)
+        dump_meta(args.repo, args.meta, revision=args.revision)
         return
 
-    api = json.loads(http_get(HF_API.format(repo=args.repo)))
+    api_url = (HF_API.format(repo=args.repo) if args.revision == "main" else
+               HF_API_REV.format(
+                   repo=args.repo,
+                   revision=urllib.parse.quote(args.revision, safe="")))
+    api = json.loads(http_get(api_url))
     sizes = {
         s["rfilename"]: s.get("size")
         for s in api.get("siblings", [])
@@ -355,7 +458,8 @@ def main():
 
     out = []
     for fn in picks:
-        layer, shared, hdr, experts, max_exp = measure(args.repo, fn, sizes[fn])
+        layer, shared, hdr, experts, max_exp, engram = _measure_all(
+            args.repo, fn, sizes[fn], revision=args.revision)
         quant = fn.removesuffix(".gguf").removeprefix(stem + "-")
         row = {
             "quant": quant,
@@ -368,6 +472,15 @@ def main():
             row["expert_weight_bytes"] = sum(experts.values())
             row["expert_max_tensor_bytes"] = max_exp
             row["moe_first_layer"] = min(experts)
+        if engram:
+            # Only blk.*.engram_embd.weight belongs to the host-eligible
+            # sparse lookup-table family. Keep the public field precise: the
+            # smaller Engram Q/K/WKV projections remain ordinary GPU weights.
+            row["engram_table_bytes"] = sum(engram.values())
+            row["engram_tables"] = [
+                {"layer": layer, "bytes": engram[layer]}
+                for layer in sorted(engram)
+            ]
         out.append(row)
         extra = ""
         if experts:
@@ -375,6 +488,9 @@ def main():
             per = sorted(experts.values())
             extra = (f" experts={sum(experts.values()):>14,} blocks={lo}..{hi}"
                      f" spread={(per[-1] - per[0]) / per[-1]:.3%}")
+        if engram:
+            extra += (f" engram={sum(engram.values()):>14,}"
+                      f" layers={','.join(str(x) for x in sorted(engram))}")
         print(
             f"{fn:<40} layer={layer:>14,} shared={shared:>13,} header={hdr:>10,} "
             f"total={sizes[fn]:>14,}{extra}",

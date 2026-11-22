@@ -4,7 +4,9 @@
  */
 #include "idletoken_modelsize.h"
 #include "idletoken_gguf.h"
+#include "idletoken_sha256.h"
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -286,6 +288,74 @@ static int tensor_is_moe_pool_weight(const idletoken_gguf_tensor *t,
     return tensor_is_moe_expert(t->name, layer_out);
 }
 
+/* Sparse lookup table used by DeepSeek V4.1 Engram. The other Engram tensors
+ * (q/k/wkv) are small projections and remain ordinary owner-GPU block
+ * weights. Keep this exact: broad `engram_` matching would overstate the VRAM
+ * automatic HYBRID can release and understate the owning layer's GPU need. */
+static int tensor_is_engram_table(const char *name, unsigned *layer_out) {
+    if (!name || strncmp(name, "blk.", 4) != 0) return 0;
+    const unsigned char *p = (const unsigned char *)name + 4;
+    if (*p < '0' || *p > '9') return 0;
+    const unsigned char *const digits = p;
+    uint64_t layer = 0;
+    int overflow = 0;
+    do {
+        const unsigned digit = (unsigned)(*p - '0');
+        if (!overflow) {
+            if (layer > (UINT32_MAX - digit) / 10u)
+                overflow = 1;
+            else
+                layer = layer * 10u + digit;
+        }
+        ++p;
+    } while (*p >= '0' && *p <= '9');
+    if (*p != '.' || strcmp((const char *)p + 1,
+                             "engram_embd.weight") != 0)
+        return 0;
+    /* The managed-engine contract hashes the tensor's actual canonical name.
+     * Do not normalize blk.01 to blk.1 here: doing so could let the product
+     * mint a digest which the engine correctly refuses as a different table. */
+    if (digits[0] == '0' && p - digits > 1) return -1;
+    if (overflow) return -1;
+    if (layer_out) *layer_out = (unsigned)layer;
+    return 1;
+}
+
+/* A failed MoE-directory scan usually means only that automatic Hybrid is
+ * unavailable: the full-GPU byte budget still comes from the file itself and
+ * remains usable. Engram is the exception. Once either the GGUF architecture
+ * declares DeepSeek V4.1 or the directory exposes an Engram table-shaped
+ * tensor, losing the rest of the scan must fail the whole resolution rather
+ * than erase the coordinator-local placement contract.
+ *
+ * Keep this state separate from the diagnostic string. Dispatching policy by
+ * strstr(error, "Engram") made a canonical table followed by an unrelated
+ * corrupt directory entry look like an ordinary MoE scan failure. */
+typedef enum {
+    ENGRAM_SCAN_NONE = 0,
+    ENGRAM_SCAN_CANONICAL,
+    ENGRAM_SCAN_MALFORMED,
+} engram_scan_observation;
+
+typedef struct {
+    int required_by_architecture;
+    engram_scan_observation observation;
+} engram_scan_state;
+
+static int gguf_arch_requires_engram(const char *path) {
+    char ignored[128] = "";
+    idletoken_gguf_meta *m = idletoken_gguf_meta_open(
+        path, ignored, sizeof ignored);
+    if (!m) return 0;
+    char arch[64] = "";
+    const int required =
+        idletoken_gguf_meta_str(m, "general.architecture",
+                                arch, sizeof arch) == 0 &&
+        strcmp(arch, "deepseek41") == 0;
+    idletoken_gguf_meta_close(m);
+    return required;
+}
+
 /* Add one GGUF part's padded tensor spans to the per-layer expert buckets.
  * Offsets, rather than a hand-maintained ggml dtype table, are the source of
  * truth; this is the same byte-accounting rule model_auto.c uses for the
@@ -297,6 +367,12 @@ static int add_expert_part(const char *path, uint32_t n_layers,
                            uint64_t pool_hash[IDLETOKEN_LLPLAN_MAX_LAYERS],
                            uint64_t pool_slot[IDLETOKEN_LLPLAN_MAX_LAYERS],
                            uint64_t pool_max[IDLETOKEN_LLPLAN_MAX_LAYERS],
+                           uint64_t engram_per_layer[IDLETOKEN_LLPLAN_MAX_LAYERS],
+                           uint64_t *engram_total,
+                           uint64_t engram_payload_per_layer[IDLETOKEN_LLPLAN_MAX_LAYERS],
+                           uint64_t *engram_payload_total,
+                           uint8_t engram_seen[IDLETOKEN_LLPLAN_MAX_LAYERS],
+                           engram_scan_state *engram_scan,
                            uint64_t block_bytes[IDLETOKEN_LLPLAN_MAX_LAYERS],
                            uint64_t *shared_bytes,
                            uint64_t *total, char *err, size_t err_cap) {
@@ -305,6 +381,16 @@ static int add_expert_part(const char *path, uint32_t n_layers,
     if (!m) {
         if (err && err_cap) snprintf(err, err_cap, "%s", gerr);
         return -1;
+    }
+    /* Architecture is GGUF metadata, not a filename/model-id guess. Every
+     * DeepSeek V4.1 file must prove its Engram inventory even on the internal
+     * --llama-gguf path, where no curated variant table exists yet. */
+    if (engram_scan) {
+        char arch[64] = "";
+        if (idletoken_gguf_meta_str(m, "general.architecture",
+                                    arch, sizeof arch) == 0 &&
+            strcmp(arch, "deepseek41") == 0)
+            engram_scan->required_by_architecture = 1;
     }
     struct stat st;
     const uint64_t data_start = idletoken_gguf_data_offset(m);
@@ -315,7 +401,14 @@ static int add_expert_part(const char *path, uint32_t n_layers,
     }
     const uint64_t data_bytes = (uint64_t)st.st_size - data_start;
     const uint64_t nt = idletoken_gguf_meta_n_tensors(m);
-    typedef struct { uint64_t off; int layer; int block; int pool; } ent;
+    typedef struct {
+        uint64_t off;
+        uint64_t engram_payload;
+        int layer;
+        int block;
+        int pool;
+        int engram;
+    } ent;
     ent *e = (ent *)calloc(nt ? (size_t)nt : 1, sizeof(*e));
     if (!e) {
         if (err && err_cap) snprintf(err, err_cap, "out of memory reading GGUF tensors");
@@ -375,6 +468,48 @@ static int add_expert_part(const char *path, uint32_t n_layers,
             pool_hash[pool_layer] += tensor_name_fnv1a(t.name);
             e[i].pool = 1;
         }
+        /* Inspect Engram before generic past-stack demotion. Extra MTP/NextN
+         * blocks are legitimately shared, but blk.N.engram_embd.weight is a
+         * backbone placement contract: an out-of-range N must be rejected,
+         * not quietly reclassified as shared. */
+        unsigned engram_layer = 0;
+        const int engram_match = tensor_is_engram_table(
+            t.name, &engram_layer);
+        if (engram_match != 0) {
+            if (engram_scan)
+                engram_scan->observation = engram_match < 0
+                    ? ENGRAM_SCAN_MALFORMED : ENGRAM_SCAN_CANONICAL;
+            if (engram_match < 0 || engram_layer >= n_layers ||
+                engram_layer >= IDLETOKEN_LLPLAN_MAX_LAYERS) {
+                if (err && err_cap)
+                    snprintf(err, err_cap, "invalid Engram table %s", t.name);
+                free(e);
+                idletoken_gguf_meta_close(m);
+                return -1;
+            }
+            uint64_t payload = 0;
+            if (engram_seen[engram_layer]) {
+                if (err && err_cap)
+                    snprintf(err, err_cap,
+                             "duplicate Engram table %s across GGUF shards",
+                             t.name);
+                free(e);
+                idletoken_gguf_meta_close(m);
+                return -1;
+            }
+            if (idletoken_gguf_tensor_nbytes(&t, &payload) != 0 || payload == 0) {
+                if (err && err_cap)
+                    snprintf(err, err_cap,
+                             "invalid Engram table payload geometry for %s",
+                             t.name);
+                free(e);
+                idletoken_gguf_meta_close(m);
+                return -1;
+            }
+            engram_seen[engram_layer] = 1;
+            e[i].engram = (int)engram_layer + 1;
+            e[i].engram_payload = payload;
+        }
     }
     for (uint64_t i = 1; i < nt; i++) {
         ent key = e[i];
@@ -421,6 +556,33 @@ static int add_expert_part(const char *path, uint32_t n_layers,
                 if (bytes > pool_max[e[i].layer]) pool_max[e[i].layer] = bytes;
             }
         }
+        if (e[i].engram > 0) {
+            const unsigned layer = (unsigned)e[i].engram - 1;
+            if (e[i].engram_payload > bytes) {
+                if (err && err_cap)
+                    snprintf(err, err_cap,
+                             "Engram payload exceeds its GGUF span in %s",
+                             path);
+                free(e);
+                idletoken_gguf_meta_close(m);
+                return -1;
+            }
+            if (UINT64_MAX - engram_per_layer[layer] < bytes ||
+                UINT64_MAX - *engram_total < bytes ||
+                UINT64_MAX - engram_payload_per_layer[layer] <
+                    e[i].engram_payload ||
+                UINT64_MAX - *engram_payload_total < e[i].engram_payload) {
+                if (err && err_cap)
+                    snprintf(err, err_cap, "Engram byte count overflow in %s", path);
+                free(e);
+                idletoken_gguf_meta_close(m);
+                return -1;
+            }
+            engram_per_layer[layer] += bytes;
+            *engram_total += bytes;
+            engram_payload_per_layer[layer] += e[i].engram_payload;
+            *engram_payload_total += e[i].engram_payload;
+        }
     }
     const uint64_t prefix = data_start + (nt ? e[0].off : data_bytes);
     if (UINT64_MAX - *shared_bytes < prefix) {
@@ -440,6 +602,7 @@ static int add_expert_part(const char *path, uint32_t n_layers,
  * few MiB and no tensor payload is read. */
 static int gguf_expert_layout(const char *path, uint32_t n_layers,
                               idletoken_llm_model_size *out,
+                              engram_scan_state *engram_scan,
                               char *err, size_t err_cap) {
     if (!path || !path[0] || !out || n_layers == 0 ||
         n_layers > IDLETOKEN_LLPLAN_MAX_LAYERS) {
@@ -453,6 +616,7 @@ static int gguf_expert_layout(const char *path, uint32_t n_layers,
         return -1;
     }
     if (part_total == 0) part_total = 1;
+    uint8_t engram_seen[IDLETOKEN_LLPLAN_MAX_LAYERS] = {0};
     const size_t plen = strlen(path);
     for (unsigned part = 1; part <= part_total; part++) {
         char current[1024];
@@ -473,6 +637,12 @@ static int gguf_expert_layout(const char *path, uint32_t n_layers,
                             out->expert_pool_weight_hash_per_layer,
                             out->expert_pool_slot_bytes_per_layer,
                             out->expert_pool_max_tensor_per_layer,
+                            out->engram_table_bytes_per_layer,
+                            &out->engram_table_bytes_total,
+                            out->engram_table_payload_bytes_per_layer,
+                            &out->engram_table_payload_bytes_total,
+                            engram_seen,
+                            engram_scan,
                             out->weight_bytes_per_layer,
                             &out->weight_bytes_shared,
                             &out->expert_bytes_total, err, err_cap) != 0)
@@ -484,7 +654,139 @@ static int gguf_expert_layout(const char *path, uint32_t n_layers,
         return -1;
     }
     out->expert_bytes_complete = 1;
+    out->engram_table_bytes_complete = out->engram_table_bytes_total > 0;
+    out->engram_table_payload_bytes_complete =
+        out->engram_table_bytes_complete &&
+        out->engram_table_payload_bytes_total > 0;
     return 0;
+}
+
+static void sha256_prefixed_hex(const uint8_t digest[32],
+                                char out[IDLETOKEN_ENGRAM_DIGEST_CAP]) {
+    static const char hex[] = "0123456789abcdef";
+    memcpy(out, "sha256:", 7);
+    for (size_t i = 0; i < 32; ++i) {
+        out[7 + i * 2] = hex[digest[i] >> 4];
+        out[8 + i * 2] = hex[digest[i] & 15];
+    }
+    out[71] = '\0';
+}
+
+int idletoken_engram_table_digest(
+        const idletoken_llm_model_size *model,
+        char out[IDLETOKEN_ENGRAM_DIGEST_CAP],
+        char *why, size_t why_cap) {
+#define TABLE_FAIL(...) do { \
+    if (out) out[0] = '\0'; \
+    if (why && why_cap) snprintf(why, why_cap, __VA_ARGS__); \
+    return -1; \
+} while (0)
+    if (why && why_cap) why[0] = '\0';
+    if (!model || !out || model->n_layers == 0 ||
+        model->n_layers > IDLETOKEN_LLPLAN_MAX_LAYERS)
+        TABLE_FAIL("invalid Engram model geometry");
+    if (!model->engram_table_bytes_complete ||
+        model->engram_table_bytes_estimated ||
+        !model->engram_table_payload_bytes_complete ||
+        model->engram_table_bytes_total == 0 ||
+        model->engram_table_payload_bytes_total == 0)
+        TABLE_FAIL("exact Engram table payload inventory is unavailable");
+
+    idletoken_sha256_ctx sha;
+    idletoken_sha256_init(&sha);
+    static const char prefix[] = "idletoken-engram-tables-v1\n";
+    idletoken_sha256_update(&sha, prefix, sizeof prefix - 1);
+    uint64_t padded_sum = 0;
+    uint64_t payload_sum = 0;
+    unsigned count = 0;
+    for (uint32_t layer = 0; layer < model->n_layers; ++layer) {
+        const uint64_t padded = model->engram_table_bytes_per_layer[layer];
+        const uint64_t payload =
+            model->engram_table_payload_bytes_per_layer[layer];
+        if ((padded == 0) != (payload == 0) || payload > padded)
+            TABLE_FAIL("Engram table payload/span mismatch at layer %u", layer);
+        if (!payload) continue;
+        if (UINT64_MAX - padded_sum < padded ||
+            UINT64_MAX - payload_sum < payload)
+            TABLE_FAIL("Engram table inventory overflows uint64");
+        padded_sum += padded;
+        payload_sum += payload;
+        ++count;
+        char line[128];
+        const int n = snprintf(line, sizeof line,
+                               "blk.%u.engram_embd.weight\t%" PRIu64 "\n",
+                               layer, payload);
+        if (n < 0 || (size_t)n >= sizeof line)
+            TABLE_FAIL("Engram table digest record is too long");
+        idletoken_sha256_update(&sha, line, (size_t)n);
+    }
+    if (count == 0 || padded_sum != model->engram_table_bytes_total ||
+        payload_sum != model->engram_table_payload_bytes_total)
+        TABLE_FAIL("Engram table inventory total is inconsistent");
+
+    uint8_t digest[32];
+    idletoken_sha256_final(&sha, digest);
+    sha256_prefixed_hex(digest, out);
+    return 0;
+#undef TABLE_FAIL
+}
+
+static int engram_plan_atom_valid(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
+        if (*p < 0x20 || *p > 0x7e) return 0;
+    return 1;
+}
+
+int idletoken_engram_plan_digest(
+        const idletoken_llm_model_size *model,
+        const char *placement, const char *device,
+        char out[IDLETOKEN_ENGRAM_DIGEST_CAP],
+        char *why, size_t why_cap) {
+#define PLAN_FAIL(...) do { \
+    if (out) out[0] = '\0'; \
+    if (why && why_cap) snprintf(why, why_cap, __VA_ARGS__); \
+    return -1; \
+} while (0)
+    if (why && why_cap) why[0] = '\0';
+    if (!out) return -1;
+    const int ram = placement && strcmp(placement, "ram") == 0;
+    const int gpu = placement && strcmp(placement, "gpu") == 0;
+    if ((!ram && !gpu) || !engram_plan_atom_valid(device))
+        PLAN_FAIL("managed Engram placement/device is not canonical");
+    if ((ram && strcmp(device, "CPU") != 0) ||
+        (gpu && strcmp(device, "CPU") == 0))
+        PLAN_FAIL("managed Engram placement does not match its device");
+
+    char table_digest[IDLETOKEN_ENGRAM_DIGEST_CAP];
+    if (idletoken_engram_table_digest(model, table_digest, why, why_cap) != 0) {
+        out[0] = '\0';
+        return -1;
+    }
+    idletoken_sha256_ctx sha;
+    idletoken_sha256_init(&sha);
+    static const char prefix[] = "idletoken-engram-plan-v1\nplacement=";
+    static const char device_label[] = "\ndevice=";
+    static const char digest_label[] = "\ntable_digest=";
+    static const char bytes_label[] = "\ntable_bytes=";
+    idletoken_sha256_update(&sha, prefix, sizeof prefix - 1);
+    idletoken_sha256_update(&sha, placement, strlen(placement));
+    idletoken_sha256_update(&sha, device_label, sizeof device_label - 1);
+    idletoken_sha256_update(&sha, device, strlen(device));
+    idletoken_sha256_update(&sha, digest_label, sizeof digest_label - 1);
+    idletoken_sha256_update(&sha, table_digest, strlen(table_digest));
+    idletoken_sha256_update(&sha, bytes_label, sizeof bytes_label - 1);
+    char bytes[32];
+    const int n = snprintf(bytes, sizeof bytes, "%" PRIu64 "\n",
+                           model->engram_table_payload_bytes_total);
+    if (n < 0 || (size_t)n >= sizeof bytes)
+        PLAN_FAIL("managed Engram payload byte record is too long");
+    idletoken_sha256_update(&sha, bytes, (size_t)n);
+    uint8_t digest[32];
+    idletoken_sha256_final(&sha, digest);
+    sha256_prefixed_hex(digest, out);
+    return 0;
+#undef PLAN_FAIL
 }
 
 /* Spread the manifest's MEASURED expert total over the blocks that have
@@ -567,6 +869,55 @@ nearest_variant(const idletoken_model_spec *m, uint64_t bytes, int *ambiguous) {
     if (!best || best_rel > QUANT_MATCH_TOLERANCE) return NULL;
     if (ambiguous) *ambiguous = inside > 1;
     return best;
+}
+
+/* Engram is architectural, not an optional acceleration. Once a curated
+ * model declares its lookup-table bytes, losing the exact tensor scan must
+ * not turn it into an ordinary MoE and silently admit an under-budgeted
+ * launch. This intentionally considers the whole precision menu: an unknown
+ * on-disk quant for the same curated model still has to prove that the model's
+ * required tables exist. */
+static int model_requires_engram_tables(const idletoken_model_spec *m) {
+    if (!m || !m->variants) return 0;
+    for (uint8_t i = 0; i < m->n_variants; ++i)
+        if (m->variants[i].engram_table_bytes > 0) return 1;
+    return 0;
+}
+
+static int variant_engram_layout(
+        const idletoken_model_variant *v, uint32_t n_layers,
+        uint64_t per_layer[IDLETOKEN_LLPLAN_MAX_LAYERS]) {
+    memset(per_layer, 0,
+           sizeof(uint64_t) * IDLETOKEN_LLPLAN_MAX_LAYERS);
+    if (!v || v->engram_table_bytes == 0)
+        return (!v || v->n_engram_tables == 0) ? 0 : -1;
+    if (!v->engram_tables || v->n_engram_tables == 0 ||
+        n_layers == 0 || n_layers > IDLETOKEN_LLPLAN_MAX_LAYERS)
+        return -1;
+    uint64_t total = 0;
+    for (uint16_t i = 0; i < v->n_engram_tables; ++i) {
+        const uint32_t layer = v->engram_tables[i].layer;
+        const uint64_t bytes = v->engram_tables[i].bytes;
+        if (layer >= n_layers || bytes == 0 || per_layer[layer] != 0 ||
+            UINT64_MAX - total < bytes)
+            return -1;
+        per_layer[layer] = bytes;
+        total += bytes;
+    }
+    return total == v->engram_table_bytes ? 0 : -1;
+}
+
+static int variant_engram_matches(
+        const idletoken_model_variant *v, uint32_t n_layers,
+        const idletoken_llm_model_size *actual) {
+    uint64_t expected[IDLETOKEN_LLPLAN_MAX_LAYERS];
+    if (!v || !actual || variant_engram_layout(v, n_layers, expected) != 0 ||
+        actual->engram_table_bytes_total != v->engram_table_bytes)
+        return 0;
+    for (uint32_t layer = 0; layer < n_layers; ++layer)
+        if (actual->engram_table_bytes_per_layer[layer] != expected[layer])
+            return 0;
+    return 1;
 }
 
 /* Append to a bounded string without a second snprintf dance at each call. */
@@ -842,6 +1193,12 @@ int idletoken_model_size_resolve(const idletoken_model_spec *spec,
         out->compute_bytes_256k_metal = spec->compute_bytes_256k_metal[tier];
         out->compute_bytes_1m_metal   = spec->compute_bytes_1m_metal[tier];
     }
+    out->candidate_mask_workspace_floor_128k =
+        spec->candidate_mask_workspace_floor_128k;
+    out->candidate_mask_workspace_floor_256k =
+        spec->candidate_mask_workspace_floor_256k;
+    out->candidate_mask_workspace_floor_1m =
+        spec->candidate_mask_workspace_floor_1m;
     /* The vision tower, straight from the registry: its size is a property of
      * the model, not of the weight precision or the KV tier (one tower serves
      * every quant in the menu). 0 here for a text-only model, which is what
@@ -885,9 +1242,30 @@ int idletoken_model_size_resolve(const idletoken_model_spec *spec,
         if (bytes > 0) {
             out->total_bytes = bytes;
             char xerr[256] = "";
-            if (spec->n_expert > 0 &&
+            engram_scan_state engram_scan = {0};
+            const int manifest_requires_engram =
+                model_requires_engram_tables(spec);
+            engram_scan.required_by_architecture =
+                gguf_arch_requires_engram(gguf_path);
+            if ((spec->n_expert > 0 || manifest_requires_engram ||
+                 engram_scan.required_by_architecture) &&
                 gguf_expert_layout(gguf_path, spec->n_layers, out,
+                                   &engram_scan,
                                    xerr, sizeof xerr) != 0) {
+                /* An explicit scan state, not wording in xerr, decides whether
+                 * the error erased an architectural/privacy contract. This
+                 * catches both malformed table names and a valid table seen
+                 * before a later, otherwise generic directory failure. */
+                if (manifest_requires_engram ||
+                    engram_scan.required_by_architecture ||
+                    engram_scan.observation != ENGRAM_SCAN_NONE) {
+                    if (why && why_cap)
+                        snprintf(why, why_cap,
+                                 "cannot verify required sparse Engram lookup tables "
+                                 "in %s: %s",
+                                 basename_of(gguf_path), xerr);
+                    return -1;
+                }
                 /* The full-GPU budget remains valid. Only Hybrid depends on
                  * this layout, and its planner checks `expert_bytes_complete`
                  * before promising anything. Keep serving GPU-only while
@@ -903,11 +1281,68 @@ int idletoken_model_size_resolve(const idletoken_model_spec *spec,
                        sizeof out->expert_pool_slot_bytes_per_layer);
                 memset(out->expert_pool_max_tensor_per_layer, 0,
                        sizeof out->expert_pool_max_tensor_per_layer);
+                out->engram_table_bytes_total = 0;
+                memset(out->engram_table_bytes_per_layer, 0,
+                       sizeof out->engram_table_bytes_per_layer);
+                out->engram_table_bytes_complete = 0;
+                out->engram_table_payload_bytes_total = 0;
+                memset(out->engram_table_payload_bytes_per_layer, 0,
+                       sizeof out->engram_table_payload_bytes_per_layer);
+                out->engram_table_payload_bytes_complete = 0;
                 memset(out->weight_bytes_per_layer, 0, sizeof out->weight_bytes_per_layer);
                 out->weight_bytes_shared = 0;
             }
             int ambiguous = 0;
             const idletoken_model_variant *v = nearest_variant(spec, bytes, &ambiguous);
+            const int requires_engram = manifest_requires_engram ||
+                engram_scan.required_by_architecture;
+            if (requires_engram &&
+                (!out->engram_table_bytes_complete ||
+                 out->engram_table_bytes_total == 0)) {
+                if (why && why_cap)
+                    snprintf(why, why_cap,
+                             "cannot verify required sparse Engram lookup "
+                             "tables in %s: %s. Refusing instead of treating "
+                             "the model as an ordinary MoE",
+                             basename_of(gguf_path),
+                             xerr[0] ? xerr : "exact tensor layout is absent");
+                return -1;
+            }
+            /* An auto/internal --llama-gguf spec deliberately has no
+             * precision menu: its exact tensor directory is the only layout
+             * authority available.  Accept that measured inventory after the
+             * completeness checks above.  A curated spec is different: once
+             * it carries variants, the selected/nearest immutable manifest
+             * layout (or one of the menu layouts for an unknown quant) must
+             * still match byte-for-byte.  Keeping the two cases explicit
+             * prevents architecture metadata from bypassing a curated
+             * contract while allowing the internal intake path to stage a
+             * new architecture without manifest-minted digest material. */
+            const int exact_internal_spec =
+                spec->n_variants == 0 && spec->variants == NULL;
+            int engram_layout_matches = !requires_engram ||
+                (engram_scan.required_by_architecture && exact_internal_spec);
+            if (requires_engram && v && v->engram_table_bytes > 0)
+                engram_layout_matches = variant_engram_matches(
+                    v, spec->n_layers, out);
+            else if (requires_engram && !v && spec->variants)
+                for (uint8_t i = 0; i < spec->n_variants; ++i)
+                    if (variant_engram_matches(&spec->variants[i],
+                                               spec->n_layers, out)) {
+                        engram_layout_matches = 1;
+                        break;
+                    }
+            if (requires_engram && !engram_layout_matches) {
+                if (why && why_cap)
+                    snprintf(why, why_cap,
+                             "sparse Engram lookup-table layout in %s does not "
+                             "match the immutable manifest%s%s; refusing the "
+                             "mismatched GGUF",
+                             basename_of(gguf_path),
+                             v ? " quant " : "",
+                             v ? v->quant : "");
+                return -1;
+            }
             if (why && why_cap) {
                 snprintf(why, why_cap, "the GGUF on disk %s (%.2f GiB)",
                          basename_of(gguf_path), (double)bytes / GiB);
@@ -963,6 +1398,53 @@ int idletoken_model_size_resolve(const idletoken_model_spec *spec,
         estimate_expert_layout(spec, layer_b, shared_b,
                                v ? v->expert_weight_bytes : 0,
                                v ? v->expert_max_tensor_bytes : 0, out);
+    if (v && v->engram_table_bytes > 0) {
+        uint64_t expected[IDLETOKEN_LLPLAN_MAX_LAYERS];
+        if (v->engram_table_bytes > layer_b ||
+            v->expert_weight_bytes > layer_b - v->engram_table_bytes ||
+            variant_engram_layout(v, spec->n_layers, expected) != 0) {
+            if (why && why_cap)
+                snprintf(why, why_cap,
+                         "the %s manifest has an invalid Engram table layout "
+                         "for quant %s", spec->id, v->quant);
+            return -1;
+        }
+        out->engram_table_bytes_total = v->engram_table_bytes;
+        memcpy(out->engram_table_bytes_per_layer, expected,
+               sizeof out->engram_table_bytes_per_layer);
+        out->engram_table_bytes_estimated = 1;
+        /* The generic pre-download layout spreads full block bytes evenly.
+         * That is impossible for V4.1: either exact Engram table is much
+         * larger than an average block by itself. Preserve the measured table
+         * buckets, then spread only the remaining ordinary layer payload.
+         * This keeps every table a subset of its block and makes the preview's
+         * layer/shared buckets close exactly without pretending to know how
+         * the non-Engram tensors vary between blocks. */
+        const uint64_t ordinary = layer_b - v->engram_table_bytes;
+        const uint64_t per_layer = ordinary / spec->n_layers;
+        const uint64_t remainder = ordinary % spec->n_layers;
+        for (uint32_t i = 0; i < spec->n_layers; ++i) {
+            const uint64_t base = per_layer + (i < remainder ? 1 : 0);
+            if (UINT64_MAX - base < expected[i]) {
+                if (why && why_cap)
+                    snprintf(why, why_cap,
+                             "the %s manifest overflows Engram layer %u for "
+                             "quant %s", spec->id, i, v->quant);
+                return -1;
+            }
+            out->weight_bytes_per_layer[i] = base + expected[i];
+            if (out->expert_bytes_per_layer[i] >
+                out->weight_bytes_per_layer[i]) {
+                if (why && why_cap)
+                    snprintf(why, why_cap,
+                             "the %s manifest has Engram/expert bytes that "
+                             "exceed layer %u for quant %s",
+                             spec->id, i, v->quant);
+                return -1;
+            }
+        }
+        out->weight_bytes_shared = shared_b;
+    }
     apply_mtp_size(spec, out, v ? v->mtp_layers : 0,
                    v ? v->mtp_weight_bytes : 0, spec->mtp_kv_bytes_per_token);
     apply_external_mtp_size(spec, quant, NULL, out);

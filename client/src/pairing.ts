@@ -9,6 +9,7 @@
 // simulated peers can never be mistaken for a real cluster (philosophy 9/15).
 
 import type { EngineTuning, OverflowTuning } from "./settings";
+import type { NodeBackend } from "./models";
 import { forgetSimLoadedModel } from "./clusterStats";
 
 export type NodeRole = "coordinator" | "worker";
@@ -44,6 +45,10 @@ export interface PeerNode {
    * its per-process WDDM page-lock budget before publishing this number. */
   ramExpertFree?: number;
   unifiedMemory?: boolean;
+  /** Engine compute backend as explicitly reported by this roster member.
+   * Current/older native rosters omit it; callers must treat absence as
+   * unknown, never derive a remote backend from this machine's OS or GPU name. */
+  backend?: NodeBackend;
   /** True only when this node has the cluster's exact model+precision as a
    * complete, integrity-checked local GGUF. Start is gated on every member. */
   modelReady?: boolean;

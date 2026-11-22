@@ -76,6 +76,13 @@ typedef enum {
     IDLETOKEN_KV_TIER_COUNT = 3,
 } idletoken_kv_tier;
 
+/* One measured sparse lookup table inside a decoder block. The list is
+ * precision-specific because padded GGUF spans change with quantization. */
+typedef struct {
+    uint16_t layer;
+    uint64_t bytes;
+} idletoken_model_sparse_table;
+
 /* One selectable precision (quant) of a model. Small models ship in several
  * quants (Q4_K_M default .. BF16) that differ only in byte size + download
  * source; the shape (layers/hidden/kv) is quant-independent and lives on the
@@ -101,6 +108,15 @@ typedef struct {
      * then unavailable and the card says so rather than inventing it. */
     uint64_t expert_weight_bytes;
     uint64_t expert_max_tensor_bytes;
+    /* Sparse token-derived lookup tables that may be pinned to the
+     * coordinator and placed in its host-memory side of automatic HYBRID.
+     * This is ONLY the large blk.*.engram_embd.weight family, not the small
+     * Engram Q/K/WKV projections, which remain ordinary owner-GPU weights.
+     * Measured from padded GGUF tensor spans, already included in
+     * layer_weight_bytes, and therefore never an additional copy. */
+    uint64_t engram_table_bytes;
+    const idletoken_model_sparse_table *engram_tables;
+    uint16_t n_engram_tables;
     const char *gguf;              /* default filename for this quant */
     /* Verified at this precision's immutable GGUF revision, including all
      * shards. Metadata alone is insufficient: all NextN heads must exist.
@@ -260,6 +276,18 @@ typedef struct {
     uint64_t compute_bytes_128k_metal[IDLETOKEN_KV_TIER_COUNT];
     uint64_t compute_bytes_256k_metal[IDLETOKEN_KV_TIER_COUNT];
     uint64_t compute_bytes_1m_metal[IDLETOKEN_KV_TIER_COUNT];
+
+    /* Some sparse-attention graphs have an architecture-derived allocation
+     * floor which is visible before a full backend dry-run. DeepSeek V4.1's
+     * two-level selector materializes an F32 [compressed_ctx, n_ubatch] mask;
+     * at the managed n_ubatch=512 that alone is 256 MiB / 512 MiB / 2 GiB at
+     * the three product tiers. These numbers are NOT extra bytes to add to the
+     * measured compute buffers: the dry-run total already contains the mask.
+     * They validate that total. A non-zero measurement below its floor is
+     * treated exactly like a missing measurement and admission refuses. */
+    uint64_t candidate_mask_workspace_floor_128k;
+    uint64_t candidate_mask_workspace_floor_256k;
+    uint64_t candidate_mask_workspace_floor_1m;
 
     /* Default-on MTP uses a separate f16 draft cache and --draft-max 3.
      * Capability belongs to each variant; this geometry/workspace belongs to

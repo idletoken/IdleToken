@@ -478,7 +478,9 @@ static int emit_block_message(sb_t *b, const char *role, size_t rl,
 
     if (is_assistant) {
         sb_t tcsb = {0};
+        sb_t rsb = {0};
         int n_calls = 0;
+        int reasoning_pieces = 0;
         size_t it = 0;
         const char *el;
         long el_len;
@@ -488,6 +490,20 @@ static int emit_block_message(sb_t *b, const char *role, size_t rl,
             size_t tyl;
             if (idletoken_json_obj_str(el, (size_t)el_len, "type", &ty, &tyl) != 0)
                 continue;
+            if (tyl == 8 && memcmp(ty, "thinking", 8) == 0) {
+                const char *thinking;
+                size_t thinking_len;
+                if (idletoken_json_obj_str(el, (size_t)el_len, "thinking",
+                                           &thinking, &thinking_len) == 0) {
+                    /* Match llama.cpp's own Anthropic adapter: adjacent
+                     * thinking blocks are concatenated verbatim. Inserting a
+                     * separator would make a replayed assistant turn differ
+                     * from the tokens the engine originally generated. */
+                    sb_put(&rsb, thinking, thinking_len);
+                    if (thinking_len > 0) reasoning_pieces++;
+                }
+                continue;
+            }
             if (tyl != 8 || memcmp(ty, "tool_use", 8) != 0) continue;
             const char *id, *nm;
             size_t idl, nml;
@@ -511,11 +527,16 @@ static int emit_block_message(sb_t *b, const char *role, size_t rl,
             sb_cstr(&tcsb, "\"}}");
             n_calls++;
         }
-        if (text_pieces > 0 || n_calls > 0) {
+        if (text_pieces > 0 || n_calls > 0 || reasoning_pieces > 0) {
             if (*n_msgs) sb_cstr(b, ",");
             sb_cstr(b, "{\"role\":\"assistant\",\"content\":\"");
             if (tsb.p) sb_put(b, tsb.p, tsb.len);
             sb_cstr(b, "\"");
+            if (reasoning_pieces) {
+                sb_cstr(b, ",\"reasoning_content\":\"");
+                if (rsb.p) sb_put(b, rsb.p, rsb.len);
+                sb_cstr(b, "\"");
+            }
             if (n_calls) {
                 sb_cstr(b, ",\"tool_calls\":[");
                 if (tcsb.p) sb_put(b, tcsb.p, tcsb.len);
@@ -526,7 +547,9 @@ static int emit_block_message(sb_t *b, const char *role, size_t rl,
             emitted++;
         }
         if (tcsb.oom) b->oom = 1;
+        if (rsb.oom) b->oom = 1;
         free(tcsb.p);
+        free(rsb.p);
     } else {
         /* tool_result blocks answer the PREVIOUS assistant turn's tool calls,
          * so their {"role":"tool"} messages must precede this turn's text. */

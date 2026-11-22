@@ -144,7 +144,11 @@ typedef struct {
 } idletoken_llama_mtp_draft;
 
 /* mtp_enabled is the exact GGUF capability after resource admission; it is
- * not a user toggle. MTP launches require the patched engine capability flag. */
+ * not a user toggle. MTP launches require the patched engine capability flag.
+ * candidate_mask_workspace_locked says the admitted graph-workspace floor was
+ * measured for one complete launch profile, and therefore forbids changes to
+ * context, slots, batch/ubatch, KV type, attention or offload settings even
+ * when this GGUF has no MTP draft. */
 idletoken_llama *idletoken_llama_start(const char *bin, const char *gguf,
                                        int port, const char *engine_sock,
                                        uint32_t ctx_size, uint32_t yarn_orig_ctx,
@@ -156,6 +160,7 @@ idletoken_llama *idletoken_llama_start(const char *bin, const char *gguf,
                                        const char *grow_dir,
                                        const idletoken_llama_vision *vision,
                                        int mtp_enabled,
+                                       int candidate_mask_workspace_locked,
                                        const idletoken_llama_mtp_draft *draft,
                                        char *err, size_t err_cap);
 
@@ -270,7 +275,8 @@ const char *idletoken_llama_ngl_arg(const char *cluster_args);
 
 /* Does this IDLETOKEN_LLAMA_ARGS string replace admitted assets or placement?
  * Returns the offending flag (a static string) or NULL. The budget variant
- * additionally limits active MTP launches to measured diagnostic options.
+ * additionally limits active MTP and candidate-mask launches to measured
+ * diagnostic options.
  *
  * The coordinator refuses to start when this hits: those flags are computed
  * from the scheduler plan and pin layer 0 + the token embedding to the local
@@ -289,7 +295,8 @@ const char *idletoken_llama_ngl_arg(const char *cluster_args);
  * engine as `--tensor-split`. A literal matcher misses it, which is exactly the
  * bypass measured on 2026-08-20. */
 const char *idletoken_llama_placement_flag(const char *args);
-const char *idletoken_llama_budget_flag(const char *args, int mtp_enabled);
+const char *idletoken_llama_budget_flag(const char *args, int mtp_enabled,
+                                        int candidate_mask_workspace_locked);
 /* Child environment policy, shared by Windows and POSIX managed launches.
  * Accepts NAME or NAME=VALUE and compares names without Windows case bypasses. */
 int idletoken_llama_env_keep(const char *entry);

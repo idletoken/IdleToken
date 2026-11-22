@@ -808,13 +808,22 @@ export default function Chat(props: {
         // never happened (or is half a sentence) asks the model to continue
         // from a reply it never gave.
         const wire = history
-          .filter((m) => !m.error && (m.role === "user" || m.text))
+          // Keep a completed assistant turn's thinking block in the replayed
+          // transcript. The engine's KV slot contains those tokens; dropping
+          // them makes the next prompt diverge at the start of the assistant
+          // turn, so only the prefix before the previous answer can be reused.
+          .filter((m) => !m.error && (m.role === "user" || m.text || m.reasoning))
           .map((m) => {
             // Pictures first, then the words, because that is the order the
             // user composed them in and every vision template places the image
             // marker where the block sits. `images` (this session) before
             // `thumbs` (reloaded history) — see ChatMsg.
             const pics = m.images?.length ? m.images : m.thumbs ?? [];
+            if (m.role === "assistant" && m.reasoning) {
+              const blocks: unknown[] = [{ type: "thinking", thinking: m.reasoning }];
+              if (m.text) blocks.push({ type: "text", text: m.text });
+              return { role: m.role, content: blocks };
+            }
             if (!pics.length) return { role: m.role, content: m.text };
             const blocks: unknown[] = [];
             for (const url of pics) {
@@ -830,14 +839,22 @@ export default function Chat(props: {
         let tFirst = 0;
         let nDeltas = 0;
         let lastPrefill: { done: number; total: number; reused: number } | null = null;
+        let lastUsage: { promptTokens: number; cachedTokens: number; cacheHit: boolean } | null = null;
         await new Promise<void>((resolve, reject) => {
           let un: (() => void) | null = null;
-          listen<{ id: string; kind: string; text?: string; message?: string; done?: number; total?: number; reused?: number }>("api-chat", (ev) => {
+          listen<{ id: string; kind: string; text?: string; message?: string; done?: number; total?: number; reused?: number; promptTokens?: number; cachedTokens?: number; cacheHit?: boolean }>("api-chat", (ev) => {
             const p = ev.payload;
             if (p.id !== reqId) return;
             if (p.kind === "progress") {
               lastPrefill = { done: p.done ?? 0, total: p.total ?? 0, reused: p.reused ?? 0 };
               setPhase("prefill", lastPrefill);
+            }
+            if (p.kind === "usage") {
+              lastUsage = {
+                promptTokens: p.promptTokens ?? 0,
+                cachedTokens: p.cachedTokens ?? 0,
+                cacheHit: p.cacheHit ?? ((p.cachedTokens ?? 0) > 0),
+              };
             }
             // Thinking and answer are two channels of the same generation, so
             // both count as "the cluster started generating" and both count as
@@ -863,12 +880,16 @@ export default function Chat(props: {
             if (p.kind === "done") {
               un?.();
               if (nDeltas > 0) {
+                const promptTokens = lastUsage?.promptTokens || lastPrefill?.total;
+                const reused = lastUsage
+                  ? (lastUsage.cacheHit ? lastUsage.cachedTokens : 0)
+                  : lastPrefill?.reused;
                 const stats = {
                   ttftMs: tFirst - t0,
                   totalMs: performance.now() - t0,
                   tokens: nDeltas,
-                  reused: lastPrefill?.reused,
-                  promptTokens: lastPrefill?.total,
+                  reused,
+                  promptTokens,
                 };
                 setActiveMsgs((m) => {
                   const out = [...m];
