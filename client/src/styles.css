@@ -3056,6 +3056,7 @@ textarea {
 }
 
 .capacity__spine {
+  grid-column: 2;
   height: 52px;
   margin: 0;
 }
