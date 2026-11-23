@@ -762,13 +762,6 @@ function NodeCapacityCard(props: {
                   </strong>
                 </span>
               </div>
-              {showCoordinatorHostRam ? (
-                <span className="capacity__resource-note">
-                  {t("capacity.coordinatorReserve", {
-                    n: `${GiBNeed(planCoordinatorHostRamNeed ?? 0)} GiB`,
-                  })}
-                </span>
-              ) : null}
               <div className="spine capacity__spine" role="img" aria-label={`${t("node.ram")} · ${t("capacity.available")} ${GiBHave(ramCardAvailable)} GiB · ${t("capacity.reserveBudget")} ${ramCardNeedBytes ? `${GiBNeed(ramCardNeedBytes)} GiB` : "—"}`}>
                 {ticks.map((_, i) => (
                   <span key={i} className={`tick${i < ramVisibleLayers ? " tick--on" : ""}`} />

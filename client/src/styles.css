@@ -3044,13 +3044,6 @@ textarea {
   color: #b45309;
 }
 
-.capacity__resource-note {
-  grid-column: 2;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--ink-faint);
-}
-
 [data-theme="dark"] .capacity__resource-stat strong.capacity__gap {
   color: var(--spark-2);
 }
