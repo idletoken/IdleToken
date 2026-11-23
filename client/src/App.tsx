@@ -472,6 +472,14 @@ function NodeCapacityCard(props: {
   // MTP Host and Engram Host share one physical coordinator RAM gate. Remote
   // members' spare RAM cannot satisfy either allocation.
   const coordinatorHostRamAvailable = ramPools.coordinatorRamBytes;
+  // The card has two physical resource rows: VRAM and system RAM. Coordinator
+  // Host RAM is a separately checked reservation inside the system-RAM row,
+  // not a third storage pool. When there is no owner-expert pool, the row is
+  // still backed by the coordinator's ordinary RAM telemetry.
+  const ramCardAvailable = showOwnerRam
+    ? ramAvailable : coordinatorHostRamAvailable;
+  const ramCardNeedBytes = showOwnerRam
+    ? planOwnerRamNeed : planCoordinatorHostRamNeed;
   const localIsCoordinator = !clustered ||
     peers.find((peer) => peer.self)?.role === "coordinator";
   const localRamAvailable = showOwnerRam
@@ -620,9 +628,8 @@ function NodeCapacityCard(props: {
     ? Math.floor(total * Math.min(1, have / need))
     : 0;
   const gpuVisibleLayers = coverageLayers(gpuAvailable, gpuNeedBytes);
-  const ramVisibleLayers = coverageLayers(ramAvailable, ramNeedBytes);
-  const coordinatorHostRamVisibleLayers = coverageLayers(
-    coordinatorHostRamAvailable, planCoordinatorHostRamNeed);
+  const ramVisibleLayers = coverageLayers(ramCardAvailable, ramCardNeedBytes ??
+    (showOwnerRam ? ramNeedBytes : undefined));
   /* Each figure is marked short by ITS OWN pool, not by the plan's verdict.
    * Painting both amber whenever anything was short undid what the two rows
    * are for: on the machine that prompted this, video memory covered its
@@ -641,8 +648,7 @@ function NodeCapacityCard(props: {
    * verdict is not. */
   const splitShort = short && !gpuOver && !ramOver && !coordinatorHostRamOver;
   const gpuShort = gpuOver || splitShort;
-  const ramShort = ramOver || splitShort;
-  const coordinatorHostRamShort = coordinatorHostRamOver || splitShort;
+  const ramShort = ramOver || coordinatorHostRamOver || splitShort;
   // Hardware floor: the engine decided, the UI only renders the verdict. A
   // blocked machine must SAY SO up front — otherwise the card looks healthy and
   // the failure surfaces much later as a mock fallback or garbage tokens.
@@ -739,48 +745,33 @@ function NodeCapacityCard(props: {
               ))}
             </div>
           </div>
-          {showOwnerRam ? (
+          {showRam ? (
             <div className="capacity__resource">
               <span className="capacity__resource-kind">{t("node.ram")}</span>
               <div className="capacity__resource-stats">
                 <span className="capacity__resource-stat">
                   <span>{t("capacity.available")}</span>
-                  <strong>{GiBHave(ramAvailable)} GiB</strong>
+                  <strong>{GiBHave(ramCardAvailable)} GiB</strong>
                 </span>
                 <span className="capacity__resource-stat">
                   <span>{t("capacity.reserveBudget")}</span>
                   <strong className={ramShort ? "capacity__gap" : ""}>
-                    {planRamNeed !== undefined
-                      ? `${GiBNeed(planRamNeed)} GiB`
+                    {ramCardNeedBytes !== undefined
+                      ? `${GiBNeed(ramCardNeedBytes)} GiB`
                       : hybridNeed ? `${GiBNeed(hybridNeed.ramNeedBytes)} GiB` : "—"}
                   </strong>
                 </span>
               </div>
-              <div className="spine capacity__spine" role="img" aria-label={`${t("node.ram")} · ${t("capacity.available")} ${GiBHave(ramAvailable)} GiB · ${t("capacity.reserveBudget")} ${ramNeedBytes ? `${GiBNeed(ramNeedBytes)} GiB` : "—"}`}>
+              {showCoordinatorHostRam ? (
+                <span className="capacity__resource-note">
+                  {t("capacity.coordinatorReserve", {
+                    n: `${GiBNeed(planCoordinatorHostRamNeed ?? 0)} GiB`,
+                  })}
+                </span>
+              ) : null}
+              <div className="spine capacity__spine" role="img" aria-label={`${t("node.ram")} · ${t("capacity.available")} ${GiBHave(ramCardAvailable)} GiB · ${t("capacity.reserveBudget")} ${ramCardNeedBytes ? `${GiBNeed(ramCardNeedBytes)} GiB` : "—"}`}>
                 {ticks.map((_, i) => (
                   <span key={i} className={`tick${i < ramVisibleLayers ? " tick--on" : ""}`} />
-                ))}
-              </div>
-            </div>
-          ) : null}
-          {showCoordinatorHostRam ? (
-            <div className="capacity__resource">
-              <span className="capacity__resource-kind">{t("capacity.coordinatorRam")}</span>
-              <div className="capacity__resource-stats">
-                <span className="capacity__resource-stat">
-                  <span>{t("capacity.available")}</span>
-                  <strong>{GiBHave(coordinatorHostRamAvailable)} GiB</strong>
-                </span>
-                <span className="capacity__resource-stat">
-                  <span>{t("capacity.reserveBudget")}</span>
-                  <strong className={coordinatorHostRamShort ? "capacity__gap" : ""}>
-                    {`${GiBNeed(planCoordinatorHostRamNeed ?? 0)} GiB`}
-                  </strong>
-                </span>
-              </div>
-              <div className="spine capacity__spine" role="img" aria-label={`${t("capacity.coordinatorRam")} · ${t("capacity.available")} ${GiBHave(coordinatorHostRamAvailable)} GiB · ${t("capacity.reserveBudget")} ${GiBNeed(planCoordinatorHostRamNeed ?? 0)} GiB`}>
-                {ticks.map((_, i) => (
-                  <span key={i} className={`tick${i < coordinatorHostRamVisibleLayers ? " tick--on" : ""}`} />
                 ))}
               </div>
             </div>
