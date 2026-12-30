@@ -105,7 +105,8 @@ function ShareVersionBlockedDialog(
 }
 
 /** Confirm activation once; observation outages preserve the enabled intent. */
-export function ShareToggleButton({ serviceReady, onNeedLogin }: {
+export function ShareToggleButton({ serviceReady, onNeedLogin, nativeModel }: {
+  nativeModel?: { modelId: string; quant: string };
   serviceReady: boolean;
   onNeedLogin?: () => void;
 }) {
@@ -193,7 +194,7 @@ export function ShareToggleButton({ serviceReady, onNeedLogin }: {
         await agentStart({
           platformUrl: gate.url, jwt: gate.session.token, name: providerName,
           coordApiPort: s.apiPort || 8000, coordToken: s.apiToken,
-          modelId: s.modelId, quant: s.quant,
+          modelId: nativeModel?.modelId ?? s.modelId, quant: nativeModel?.quant ?? s.quant,
         });
       }
       const result = await waitForSharing(() => read(attempt.signal), { signal: attempt.signal });

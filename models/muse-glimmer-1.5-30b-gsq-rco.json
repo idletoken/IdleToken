@@ -1,0 +1,57 @@
+{
+  "id": "muse-glimmer-1.5-30b-gsq-rco",
+  "label": "Muse Glimmer 1.5 30B GSQ-RCO",
+  "family": "muse-glimmer",
+  "backend": "llamacpp",
+  "arch": "muse-glimmer",
+  "available": true,
+  "deployment": "single-node",
+  "license": "Apache-2.0",
+  "params_summary": "30B dense · 52 layers · GQA",
+  "n_layers": 52,
+  "n_embd": 6656,
+  "hc_streams": 1,
+  "n_vocab": 202048,
+  "context_max": 1048576,
+  "service_context": 8192,
+  "compute_bytes_8k_cuda": 650190976,
+  "attn": {
+    "kind": "gqa",
+    "n_head": 32,
+    "n_head_kv": 2,
+    "head_dim": 128
+  },
+  "kv": {
+    "kind": "gqa",
+    "bytes_per_token_per_layer": 1024
+  },
+  "rope_theta": 500000,
+  "split": {
+    "boundary_multiple": 0
+  },
+  "overhead_base_bytes": 1610612736,
+  "chat_template": "gguf",
+  "layer_weight_bytes": 9210519552,
+  "shared_weight_bytes": 3417255424,
+  "default_gguf": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+  "sources": [
+    {
+      "repo": "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+      "quant": "IQ3_XXS"
+    }
+  ],
+  "default_quant": "IQ3_XXS",
+  "variants": [
+    {
+      "quant": "IQ3_XXS",
+      "layer_weight_bytes": 9210519552,
+      "shared_weight_bytes": 3417255424,
+      "repo": "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+      "gguf": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+      "sha256": "744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762",
+      "revision": "910b6e20c9764098ef08b708df2e2be98a3c8394",
+      "mtp_layers": 0,
+      "mtp_weight_bytes": 0
+    }
+  ]
+}

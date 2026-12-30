@@ -1,0 +1,75 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 1e689ca..0816879 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1957,6 +1957,14 @@ private:
+         }
+
+         if (incomplete) {
++            // The next text chunk includes these bytes but only its own ID.
++            // Flush the ID separately without changing text or usage counts.
++            if (strata && slot.task->params.stream && slot.task->params.return_tokens &&
++                    slot.task->params.res_type == TASK_RESPONSE_TYPE_NONE) {
++                auto partial = result;
++                partial.text_to_send.clear();
++                send_partial_response(slot, partial, false);
++            }
+             slot.has_next_token = true;
+         }
+
+@@ -2151,6 +2159,8 @@ private:
+
+         res->verbose           = slot.task->params.verbose;
+         res->res_type          = slot.task->params.res_type;
++        res->idletoken_raw_tokens = strata && slot.task->params.return_tokens &&
++                                    res->res_type == TASK_RESPONSE_TYPE_NONE;
+         res->oaicompat_model   = slot.task->params.oaicompat_model;
+         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+
+@@ -2206,6 +2216,8 @@ private:
+         res->stream            = slot.task->params.stream;
+         res->include_usage     = slot.task->params.include_usage;
+         res->res_type          = slot.task->params.res_type;
++        res->idletoken_raw_tokens = strata && slot.task->params.return_tokens &&
++                                    res->res_type == TASK_RESPONSE_TYPE_NONE;
+         res->oaicompat_model   = slot.task->params.oaicompat_model;
+         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index b082da8..c6e3e4e 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -994,6 +994,9 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
+     if (is_begin) {
+         return; // begin marker only flushes headers, skip parsing
+     }
++    if (idletoken_raw_tokens) {
++        return;
++    }
+     state.update_chat_msg(content, true, oaicompat_msg_diffs);
+
+     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index b6da4d4..43bf037 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -269,6 +269,9 @@ struct result_prompt_progress {
+ };
+
+ struct server_task_result {
++    // Raw Glimmer token IDs may correspond to bytes that are not UTF-8.
++    // The native completion response uses no chat-parser state.
++    bool idletoken_raw_tokens = false;
+     int id           = -1;
+     int id_slot      = -1;
+
+@@ -364,6 +367,9 @@ struct server_task_result_cmpl_final : server_task_result {
+
+     virtual void update(task_result_state & state) override {
+         is_updated = true;
++        if (idletoken_raw_tokens) {
++            return;
++        }
+         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+
+         oai_resp_id = state.oai_resp_id;

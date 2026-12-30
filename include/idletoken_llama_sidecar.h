@@ -143,6 +143,16 @@ typedef struct {
     const char *device; /* one coordinator-local GPU, never RPC */
 } idletoken_llama_mtp_draft;
 
+/* Optional local text profile. NULL leaves the original engine alone.
+ * Never pass this to the tokenizer service or to a remote placement. */
+typedef struct {
+    const char *bin;
+    int required;
+    int nvfp4;
+    const char *qwen_model; /* optional pinned native text package, mutually exclusive with bin */
+    int muse_8k; /* verified Muse launch profile, including its llama.cpp fallback */
+} idletoken_strata_config;
+
 /* mtp_enabled is the exact GGUF capability after resource admission; it is
  * not a user toggle. MTP launches require the patched engine capability flag.
  * candidate_mask_workspace_locked says the admitted graph-workspace floor was
@@ -162,6 +172,7 @@ idletoken_llama *idletoken_llama_start(const char *bin, const char *gguf,
                                        int mtp_enabled,
                                        int candidate_mask_workspace_locked,
                                        const idletoken_llama_mtp_draft *draft,
+                                       const idletoken_strata_config *strata,
                                        char *err, size_t err_cap);
 
 /* The admitted GGUF capability selects the default. A diagnostic override may
@@ -218,6 +229,10 @@ void idletoken_llama_shutdown(idletoken_llama *lc);
 
 /* Thread-safe snapshots for the HTTP surface (/idletoken/v1/stats, chat 503s). */
 idletoken_llama_state idletoken_llama_get_state(idletoken_llama *lc);
+const char *idletoken_llama_backend(idletoken_llama *lc);
+/* Caller owns the sole generation slot and excludes tokenizer readers.
+ * Switch an automatic Glimmer session to llama.cpp before generation. */
+int idletoken_llama_use_backup(idletoken_llama *lc);
 int  idletoken_llama_restart_count(idletoken_llama *lc);   /* respawns performed */
 /* Where to reach the engine, in the form idletoken_llama_http_open takes:
  * "127.0.0.1:<port>" or "unix:<path>". Immutable after start, so the returned

@@ -18,6 +18,7 @@
 #include "idletoken_net.h"
 #include "idletoken_http.h"
 #include "idletoken_model.h"
+#include "idletoken_muse.h"
 #include "idletoken_gguf.h"   /* idletoken_gguf_identity — model identity */
 #include "idletoken_plan.h"
 #include "idletoken_resource.h"   /* IDLETOKEN_JOIN_REFUSED_MARK */
@@ -57,6 +58,7 @@
 #ifdef _WIN32
   #include <winsock2.h>
   #include <windows.h>
+  #include <bcrypt.h>
   #include <direct.h>
   #undef close
   #define close(fd) closesocket((SOCKET)(fd))
@@ -169,6 +171,17 @@ static const idletoken_model_spec *coord_model(void) {
  * unaffected — reading your own prompts is normal.
  * docs/threat-model-shared-compute-2026-08.md */
 static int g_shared_mode = 0;
+static idletoken_strata_config g_strata;  /* configured before any threads start */
+
+/* Flash-Next has no marketplace profile. Enforce that here even for a CLI
+ * launch or a stale agent that still knows this coordinator's TCP port. */
+static int strata_local_only(void) {
+    return g_strata.qwen_model && !strcmp(g_strata.qwen_model, "qwen3.8-flash-next");
+}
+
+/* A planned switch must not interrupt template/count calls, which run
+ * outside the inference gate. No locks are held while queuing for a slot. */
+static pthread_rwlock_t g_backend_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* Shared mode: the extra listener the platform agent hands plaintext over.
  *
@@ -477,6 +490,11 @@ static void usage(FILE *out) {
 "                      plaintext here; over TCP that leg is readable with\n"
 "                      one tcpdump on this machine. The TCP listener stays\n"
 "                      up for the local user's own client.\n"
+"  --ctx-size 8192     Windows single-node Muse IQ3_XXS or pinned Qwen only\n"
+"  --strata-qwen ID    standalone Windows Qwen package (Qwen4 shared, Flash-Next local only)\n"
+"  --strata-bin P      prefer native Glimmer (Windows, local Muse text GGUF)\n"
+"  --strata-required   fail on launch errors instead of using llama.cpp\n"
+"  --strata-nvfp4      allow automatic Glimmer prefill (default: prefer MXFP8)\n"
 "  --engine-bin P      inference engine binary to spawn (idletoken-server)\n"
 "                      (env IDLETOKEN_LLAMA_SERVER_BIN)\n"
 "  --model P           GGUF the engine loads (env IDLETOKEN_LLAMA_GGUF)\n"
@@ -2048,6 +2066,16 @@ static int request_hops(const idletoken_http_req *req) {
     return (int)v;
 }
 
+/* Reject these before request_origin() can consume a capability or mark
+ * a local-only coordinator as a provider. */
+static int strata_reject_remote(const idletoken_http_req *req) {
+    char present[2];
+    return strata_local_only() &&
+        (!strcmp(req->path, IDLETOKEN_PATH_ADMIT) ||
+         request_from_platform(req) || request_hops(req) > 0 ||
+         idletoken_http_header_get(req, IDLETOKEN_HDR_ADMISSION, present, sizeof present) == 0);
+}
+
 /* Is a platform-origin answer, in either of its two spellings? Overflow asks
  * the enum; the engine-integrity refusal and the prompt log ask this. */
 static int origin_is_platform(idletoken_origin o) {
@@ -2807,6 +2835,22 @@ static int coord_selftest(void) {
         ORG_REQ(IDLETOKEN_HDR_HOPS ": 999\r\n");
         ST(request_hops(&r) == IDLETOKEN_OVF_MAX_HOPS,
            "hops: an over-large count clamps to the budget rather than wrapping");
+
+        const char *saved_profile = g_strata.qwen_model;
+        g_strata.qwen_model = "qwen3.8-flash-next";
+        ORG_REQ("Content-Type: application/json\r\n");
+        ST(!strata_reject_remote(&r), "Flash-Next: unmarked loopback clients are permitted");
+        snprintf(r.path, sizeof r.path, "%s", IDLETOKEN_PATH_ADMIT);
+        ST(strata_reject_remote(&r), "Flash-Next: no ticket minting");
+        ORG_REQ(IDLETOKEN_HDR_ADMISSION ": ticket\r\n");
+        ST(strata_reject_remote(&r), "Flash-Next: no admission tickets");
+        ORG_REQ(IDLETOKEN_HDR_HOPS ": 1\r\n");
+        ST(strata_reject_remote(&r), "Flash-Next: no forwarded requests");
+        ORG_REQ(IDLETOKEN_HDR_ORIGIN ": platform\r\n");
+        ST(strata_reject_remote(&r), "Flash-Next: no legacy platform requests");
+        g_strata.qwen_model = "qwen4-35b-a3b";
+        ST(!strata_reject_remote(&r), "Qwen4: preserve platform admission checks");
+        g_strata.qwen_model = saved_profile;
 #undef ORG_REQ
         g_shared_mode = saved_shared;
         g_is_provider = saved_prov;
@@ -3227,6 +3271,21 @@ static int coord_selftest(void) {
                "budget source: an unrecognised quant size is used AND flagged");
             remove(p);
         }
+    }
+
+    {
+        idletoken_llm_model_size muse_ws = {0};
+        muse_ws.local_compute_bytes_8k_cuda = IDLETOKEN_MUSE_CUDA_WORKSPACE;
+        ST(!idletoken_llama_is_ctx_tier(IDLETOKEN_MUSE_CTX) &&
+           idletoken_llama_compute_bytes(&muse_ws, IDLETOKEN_MUSE_CTX, IDLETOKEN_NODE_BACKEND_CUDA) == IDLETOKEN_MUSE_CUDA_WORKSPACE,
+           "local workspace: honor the measured Muse CUDA workspace without adding a product tier");
+        ST(idletoken_llama_compute_bytes(&muse_ws, IDLETOKEN_MUSE_CTX, IDLETOKEN_NODE_BACKEND_METAL) == 0 &&
+           idletoken_llama_compute_bytes(&muse_ws, 16384, IDLETOKEN_NODE_BACKEND_CUDA) == 0 &&
+           idletoken_llama_compute_bytes(&muse_ws, IDLETOKEN_CTX_TIER_128K, IDLETOKEN_NODE_BACKEND_CUDA) == 0,
+           "local workspace: never apply Muse measurements to other backends or contexts");
+        muse_ws.compute_bytes_128k_cuda = 1ull << 30;
+        ST(idletoken_llama_compute_bytes(&muse_ws, IDLETOKEN_CTX_TIER_128K, IDLETOKEN_NODE_BACKEND_CUDA) == (1ull << 30),
+           "local workspace: preserve production admission sizing");
     }
 
     /* The cluster split is charged to the memory a node's engine can ADDRESS
@@ -4248,7 +4307,9 @@ static char *llama_openai_upstream_body(const char *body, size_t len,
              * answer directly rather than spend the whole budget on a
              * scratchpad the caller will never see. */
             sb_cstr(&b, "\"chat_template_kwargs\":{\"enable_thinking\":false},");
-        } else if (mt_eff > 0) {
+        } else if (mt_eff > 0 && (!g_llama || strcmp(idletoken_llama_backend(g_llama), "strata-glimmer"))) {
+            /* The Glimmer pipe cannot force the budget sampler. Keep explicit
+             * caller constraints visible for rejection; don't invent one. */
             char rb[64];
             snprintf(rb, sizeof(rb), "\"reasoning_budget_tokens\":%d,",
                      mt_eff / IDLETOKEN_REASONING_BUDGET_SHARE);
@@ -4349,7 +4410,7 @@ static int llama_gate_ready(int conn_fd) {
  * judged the body malformed (caller answers 400, not 503). */
 static int llama_prompt_token_count(int conn_fd,
                                     const char *oai_body, size_t len,
-                                    int *bad_request, char *err, size_t err_cap) {
+                                    int *needs_llama, int *bad_request, char *err, size_t err_cap) {
     *bad_request = 0;
     const char *engine = idletoken_llama_endpoint_of(g_llama);
     idletoken_llama_conn c;
@@ -4371,6 +4432,14 @@ static int llama_prompt_token_count(int conn_fd,
     if (!resp) {
         snprintf(err, err_cap, "engine connection failed (apply-template)");
         return -1;
+    }
+    if (g_strata.qwen_model && status == 200) {
+        /* Native Strata renders and encodes the same OpenAI request as
+         * generation, including its model-specific thinking prefix. */
+        int nt = coord_json_top_int(resp, rlen, "idletoken_prompt_tokens", -1);
+        free(resp);
+        if (nt <= 0) snprintf(err, err_cap, "invalid Qwen token count");
+        return nt > 0 ? nt : -1;
     }
     const char *pspan;
     size_t plen;
@@ -4406,6 +4475,11 @@ static int llama_prompt_token_count(int conn_fd,
                  status, o ? ": " : "", detail);
         free(resp);
         return -1;
+    }
+    if (needs_llama) {
+        /* An older adapter cannot confirm support. Prefer the baseline in
+         * automatic mode. Read only a top-level field, never prompt text. */
+        *needs_llama = coord_json_top_int(resp, rlen, "idletoken_requires_llama", 1) != 0;
     }
     llama_sb tb = {0};
     sb_cstr(&tb, "{\"content\":\"");
@@ -4513,7 +4587,7 @@ static void llama_count_tokens_route(int conn_fd, const idletoken_http_req *req)
     }
     char err[200];
     int bad = 0;
-    int n = llama_prompt_token_count(conn_fd, up, uplen, &bad, err, sizeof(err));
+    int n = llama_prompt_token_count(conn_fd, up, uplen, NULL, &bad, err, sizeof(err));
     free(up);
     if (n == -2) return;
     if (n < 0) {
@@ -4725,7 +4799,13 @@ static void llama_chat_nonstream(int conn_fd, int is_anthropic,
         ablocks = idletoken_oai_resp_to_anthropic_content(resp, rlen, sreason,
                                                           sizeof(sreason), &ablen);
 
-    size_t body_cap = clen + rclen + ablen + (size_t)tcalls_len + stop_len + 1152;
+    /* Keep the native phase clocks on the OpenAI reply. Only take the
+     * top-level, bounded object from our pinned worker. Never search the
+     * generated answer for throughput/timing fields. */
+    const char *timing = g_strata.qwen_model ? idletoken_json_obj_get(resp, rlen, "timings") : NULL;
+    long tlen = timing && *timing == '{' ? idletoken_json_value_len(timing, resp + rlen) : 0;
+    if (tlen <= 0 || tlen > 2048) { timing = ""; tlen = 0; }
+    size_t body_cap = clen + rclen + ablen + (size_t)tcalls_len + stop_len + 1152 + (size_t)tlen;
     char *body = malloc(body_cap);
     if (!body) {
         llama_error_json(conn_fd, 500, "api_error", "out of memory building the response");
@@ -4786,7 +4866,7 @@ static void llama_chat_nonstream(int conn_fd, int is_anthropic,
                        "\"usage\":{\"prompt_tokens\":%d,"
                                    "\"completion_tokens\":%d,"
                                    "\"total_tokens\":%d},"
-                       "\"cache_hit\":%s,\"cached_tokens\":%d}",
+                       "\"cache_hit\":%s,\"cached_tokens\":%d%s%.*s}",
                       (unsigned long long)req_id, (long long)time(NULL),
                       coord_model()->id,
                       rclen ? "\"reasoning_content\":\"" : "",
@@ -4797,7 +4877,8 @@ static void llama_chat_nonstream(int conn_fd, int is_anthropic,
                       stop_seq ? "\"" : "", (int)stop_json_len,
                       stop_seq ? stop_seq : "null", stop_seq ? "\"" : "",
                       up_in, n_out, up_in + n_out,
-                      cache_hit ? "true" : "false", cached_n);
+                      cache_hit ? "true" : "false", cached_n,
+                      tlen ? ",\"timings\":" : "", (int)tlen, timing);
     }
     if (bl < 0 || (size_t)bl >= body_cap)
         idletoken_http_send_error(conn_fd, 500, "response too large");
@@ -4806,9 +4887,9 @@ static void llama_chat_nonstream(int conn_fd, int is_anthropic,
     free(body);
     free(ablocks);
     free(resp);
-    fprintf(stderr, "coord: chat: generated %d tok (llama.cpp relay), stop=%s, "
+    fprintf(stderr, "coord: chat: generated %d tok (%s relay), stop=%s, "
                     "prefix reuse %d/%d tok\n",
-            n_out, stop_seq ? "stop_sequence" : (eos_stop ? "EOS" : "max_tokens"),
+            n_out, idletoken_llama_backend(g_llama), stop_seq ? "stop_sequence" : (eos_stop ? "EOS" : "max_tokens"),
             cached_n, up_in);
     llama_account(up_in, n_out, tps, t0, cached);
     llama_account_ttft_ms(prefill_ms);
@@ -5096,9 +5177,9 @@ stream_end:
                        matched_stop ? stop_escaped : NULL,
                        matched_stop ? stop_escaped_len : 0);
     }
-    fprintf(stderr, "coord: chat: generated %d tok (llama.cpp relay), stop=%s "
+    fprintf(stderr, "coord: chat: generated %d tok (%s relay), stop=%s "
                     "(streamed), prefix reuse %d/%d tok\n",
-            n_out, broke ? "decode_failed" :
+            n_out, idletoken_llama_backend(g_llama), broke ? "decode_failed" :
                    (matched_stop ? "stop_sequence" : (eos_stop ? "EOS" : "max_tokens")),
             cached > 0 ? cached : 0, n_in);
     free(stop_escaped);
@@ -5303,20 +5384,13 @@ static void coord_overflow_stream_reply(int conn_fd, int is_anthropic,
     free(msg);
 }
 
-/* The chat entry point for llamacpp mode (both faces, both stream modes).
- *
- * `origin` and `hops_in` are carried in for the admission point below: this is
- * the only place on this path where the request has been parsed and where its
- * provenance can still be read, and together they decide whether a full machine
- * may borrow another one. They are passed rather than re-derived because the
- * capability that produced `origin` has already been SPENT upstream — deriving
- * it a second time here would either fail (it is single-use) or require a
- * second, un-spent check, which is how a capability ends up being verified
- * twice and consumed never. */
-static void llama_chat_route(int conn_fd, const idletoken_http_req *req,
-                             int is_anthropic, int want_stream,
-                             idletoken_origin origin, int hops_in) {
-    if (llama_gate_ready(conn_fd) != 0) return;
+/* This helper never consumes a capability, admits a request, or records
+ * usage. After a backend change rebuild the defaults from the original
+ * request, just as a fresh llama.cpp launch would, before the only dispatch. */
+static char *llama_prepare_chat(int conn_fd, const idletoken_http_req *req,
+                                int is_anthropic, int want_stream,
+                                size_t *length, int *input, int *needs_llama) {
+    if (llama_gate_ready(conn_fd) != 0) return NULL;
     size_t uplen = 0;
     char *up;
     if (is_anthropic) {
@@ -5358,7 +5432,7 @@ static void llama_chat_route(int conn_fd, const idletoken_http_req *req,
         idletoken_http_send_error(conn_fd, 400,
                                   is_anthropic ? "missing or empty 'messages'/'content'"
                                                : "missing or malformed JSON body");
-        return;
+        return NULL;
     }
     /* Prompt cost through the engine's own template + tokenizer. This line is
      * scraped by gate G_API_MODELS (claim 2); count_tokens answers from the
@@ -5366,16 +5440,44 @@ static void llama_chat_route(int conn_fd, const idletoken_http_req *req,
      * deliberately not logged (same invariant as the cluster path). */
     char terr[200];
     int bad = 0;
-    int n_input = llama_prompt_token_count(conn_fd, up, uplen, &bad, terr, sizeof(terr));
+    int n_input = llama_prompt_token_count(conn_fd, up, uplen, needs_llama, &bad, terr, sizeof(terr));
     if (n_input == -2) {
         free(up);
-        return;
+        return NULL;
     }
     if (n_input < 0) {
         llama_error_json(conn_fd, bad ? 400 : 503, "api_error", terr);
         free(up);
-        return;
+        return NULL;
     }
+    *length = uplen;
+    *input = n_input;
+    return up;
+}
+
+/* The chat entry point for llamacpp mode (both faces, both stream modes).
+ *
+ * `origin` and `hops_in` are carried in for the admission point below: this is
+ * the only place on this path where the request has been parsed and where its
+ * provenance can still be read, and together they decide whether a full machine
+ * may borrow another one. They are passed rather than re-derived because the
+ * capability that produced `origin` has already been SPENT upstream — deriving
+ * it a second time here would either fail (it is single-use) or require a
+ * second, un-spent check, which is how a capability ends up being verified
+ * twice and consumed never. */
+static void llama_chat_route(int conn_fd, const idletoken_http_req *req,
+                             int is_anthropic, int want_stream,
+                             idletoken_origin origin, int hops_in) {
+    const int can_switch = g_strata.bin && !g_strata.required;
+    if (can_switch) pthread_rwlock_rdlock(&g_backend_lock);
+    const int on_strata = can_switch &&
+        !strcmp(idletoken_llama_backend(g_llama), "strata-glimmer");
+    size_t uplen = 0;
+    int n_input = 0, needs_llama = 0;
+    char *up = llama_prepare_chat(conn_fd, req, is_anthropic, want_stream,
+                                  &uplen, &n_input, on_strata ? &needs_llama : NULL);
+    if (can_switch) pthread_rwlock_unlock(&g_backend_lock);
+    if (!up) return;
     if (prompt_excerpt_log_on() && origin == IDLETOKEN_ORIGIN_LOCAL) {
         /* Opt-in debugging excerpt, ATTRIBUTED-LOCAL requests only. The test
          * used to be `!from_platform`, i.e. "the sender did not say it was the
@@ -5396,8 +5498,8 @@ static void llama_chat_route(int conn_fd, const idletoken_http_req *req,
         fprintf(stderr, "coord: chat: tokenized %d-tok prompt (llama.cpp relay) text=%s%s\n",
                 n_input, ex, (k == 40) ? "..." : "");
     } else {
-        fprintf(stderr, "coord: chat: tokenized %d-tok prompt (llama.cpp relay)\n",
-                n_input);
+        fprintf(stderr, "coord: chat: tokenized %d-tok prompt (%s relay)\n",
+                n_input, idletoken_llama_backend(g_llama));
     }
     /* Admission. Taken AFTER tokenizing on purpose: the token count is what
      * tells a client its request was too long for this machine. Capacity itself
@@ -5433,7 +5535,8 @@ static void llama_chat_route(int conn_fd, const idletoken_http_req *req,
          * Platform-origin work remains non-forwardable in should_forward(); a
          * local request keeps both options alive until one completes it. */
         const char *why = "off";
-        if (idletoken_overflow_should_forward(origin, want_stream, est, hops_in, &why)) {
+        if (!strata_local_only() &&
+            idletoken_overflow_should_forward(origin, want_stream, est, hops_in, &why)) {
             if (coord_overflow_relay(conn_fd, req, is_anthropic, want_stream,
                                      coord_next_req_id(), hops_in,
                                      up, uplen) == 0) {
@@ -5465,6 +5568,34 @@ static void llama_chat_route(int conn_fd, const idletoken_http_req *req,
         }
     }
     if (queued_for_local) infer_gate_waiter_remove();
+    /* No switch before admission: the existing overflow policy may have
+     * answered the request, and no switch can preempt another stream. */
+    if (on_strata) {
+        if (needs_llama && !strcmp(idletoken_llama_backend(g_llama), "strata-glimmer")) {
+            pthread_rwlock_wrlock(&g_backend_lock);
+            int ok = !idletoken_peer_closed(conn_fd) && idletoken_llama_use_backup(g_llama) == 0;
+            pthread_rwlock_unlock(&g_backend_lock);
+            if (!ok) {
+                infer_gate_release();
+                free(up);
+                llama_error_json(conn_fd, 503, "api_error", "llama.cpp fallback unavailable");
+                return;
+            }
+        }
+        /* Another admitted request may have switched while ours waited.
+         * Re-apply the original defaults and count the actual final template. */
+        if (strcmp(idletoken_llama_backend(g_llama), "strata-glimmer")) {
+            free(up);
+            up = llama_prepare_chat(conn_fd, req, is_anthropic, want_stream,
+                                    &uplen, &n_input, NULL);
+            if (!up) { infer_gate_release(); return; }
+        }
+        if (idletoken_peer_closed(conn_fd)) {
+            infer_gate_release();
+            free(up);
+            return;
+        }
+    }
     const long long t0 = now_ms();
     const uint64_t req_id = coord_next_req_id();
     if (want_stream)
@@ -6071,6 +6202,11 @@ static void handle_http_request(int conn_fd,
         idletoken_http_finish_rejection(conn_fd, 100);
         return;
     }
+    if (strata_reject_remote(&req)) {
+        idletoken_http_send_error(conn_fd, 403, "Flash-Next is local only");
+        free(req.body);
+        return;
+    }
     idletoken_adm_rc adm_refuse = IDLETOKEN_ADM_OK;
     const idletoken_origin origin = request_origin(&req, &adm_refuse);
     const int from_platform = origin_is_platform(origin);
@@ -6117,8 +6253,9 @@ static void handle_http_request(int conn_fd,
         char engine_extra[160] = "";
         if (g_llama)
             snprintf(engine_extra, sizeof(engine_extra),
-                     ",\"engine\":\"llamacpp\",\"engine_state\":\"%s\"",
-                     coord_llama_state_name());
+                     ",\"engine\":\"llamacpp\",\"engine_state\":\"%s\","
+                     "\"inference_backend\":\"%s\"",
+                     coord_llama_state_name(), idletoken_llama_backend(g_llama));
         /* cluster_size = number of workers (legacy semantics). In llamacpp
          * mode the legacy roster `n` is always 0 — count the RPC peers, or
          * /health claims a 2-machine cluster is running solo. */
@@ -6317,6 +6454,11 @@ static void handle_http_request(int conn_fd,
             ? json_value_pos((const char *)req.body, req.body_len, "enabled") : NULL;
         const int want_on = ev && (size_t)(ev - (const char *)req.body) + 4 <= req.body_len
                             && !memcmp(ev, "true", 4);
+        if (want_on && strata_local_only()) {
+            idletoken_http_send_error(conn_fd, 403, "Flash-Next cannot borrow platform capacity");
+            free(req.body);
+            return;
+        }
         char oerr[200] = "";
         char out[320];
         int n;
@@ -6386,18 +6528,19 @@ static void handle_http_request(int conn_fd,
         if (g_llama)
             snprintf(engine_extra, sizeof(engine_extra),
                      ",\"engine\":\"llamacpp\",\"engine_state\":\"%s\","
-                     "\"engine_restarts\":%d",
+                     "\"engine_restarts\":%d,\"inference_backend\":\"%s\"",
                      coord_llama_state_name(),
-                     idletoken_llama_restart_count(g_llama));
+                     idletoken_llama_restart_count(g_llama), idletoken_llama_backend(g_llama));
         /* Shared-mode posture, on the endpoint the client dashboard and the
          * platform agent already poll (P1-6). Reported as facts rather than a
          * single "trusted" flag: a node can lie about either, and a claim
          * shaped like a proof invites being read as one. */
         char shared_extra[192] = "";
-        if (g_shared_mode)
+        if (g_shared_mode || strata_local_only())
             snprintf(shared_extra, sizeof(shared_extra),
-                     ",\"shared_mode\":true,\"engine_verified\":%s,"
+                     ",\"shared_mode\":%s,\"engine_verified\":%s,"
                      "\"engine_link\":\"%s\"",
+                     g_shared_mode ? "true" : "false",
                      g_engine_unverified[0] ? "false" : "true",
                      (g_llama &&
                       strncmp(idletoken_llama_endpoint_of(g_llama), "unix:", 5) == 0)
@@ -6413,6 +6556,10 @@ static void handle_http_request(int conn_fd,
                 if (rk[0]) snprintf(stats_kvk, sizeof stats_kvk, "%s", rk);
                 if (rv[0]) snprintf(stats_kvv, sizeof stats_kvv, "%s", rv);
             }
+        }
+        if (g_strata.qwen_model) {
+            snprintf(stats_kvk, sizeof stats_kvk, "int8");
+            snprintf(stats_kvv, sizeof stats_kvv, "int8");
         }
         if (!stats_kvv[0]) snprintf(stats_kvv, sizeof stats_kvv, "%s", stats_kvk);
         /* The overflow origin is the stable, pseudonymous installation id that
@@ -6724,10 +6871,15 @@ static void handle_http_request(int conn_fd,
      * fall through to the mock or the ds4 paths (v2 hard invariant #4). The
      * mock stays reachable only in the pre-existing no-engine configuration. */
     if (g_llama) {
-        if (is_tokenize)       llama_tokenize_route(conn_fd, &req);
-        else if (is_count_tok) llama_count_tokens_route(conn_fd, &req);
-        else                   llama_chat_route(conn_fd, &req, is_anthropic, want_stream,
-                                                origin, hops_in);
+        if (is_tokenize || is_count_tok) {
+            const int protect = g_strata.bin && !g_strata.required;
+            if (protect) pthread_rwlock_rdlock(&g_backend_lock);
+            if (is_tokenize) llama_tokenize_route(conn_fd, &req);
+            else llama_count_tokens_route(conn_fd, &req);
+            if (protect) pthread_rwlock_unlock(&g_backend_lock);
+        } else {
+            llama_chat_route(conn_fd, &req, is_anthropic, want_stream, origin, hops_in);
+        }
         free(req.body);
         return;
     }
@@ -7807,6 +7959,55 @@ static void *coord_postload_prefetch_thread(void *opaque) {
     return NULL;
 }
 
+#ifdef _WIN32
+/* Verify the exact 8K profile without a shell or inheriting credentials.
+ * Windows CNG keeps hashing multi-GiB weights out of the portable scalar
+ * implementation. A missing/broken optional engine never taints a separately
+ * verified llama.cpp backup. A wrong model must never be sold as Muse. */
+static int coord_file_matches(const char *path, const char *want) {
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char digest[32], *buf = malloc(1u << 20);
+    int ok = 0;
+    if (!buf || BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0 ||
+        BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) < 0) goto done;
+    size_t n;
+    while ((n = fread(buf, 1, 1u << 20, f)) != 0)
+        if (BCryptHashData(hash, buf, (ULONG)n, 0) < 0) goto done;
+    if (ferror(f) || BCryptFinishHash(hash, digest, sizeof digest, 0) < 0) goto done;
+    char hex[65];
+    for (int i = 0; i < 32; ++i) snprintf(hex + 2*i, 3, "%02x", digest[i]);
+    ok = !strcmp(hex, want);
+done:
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    free(buf);
+    fclose(f);
+    return ok;
+}
+
+static int coord_verified_glimmer(const char *bin) {
+    static const struct { const char *name; const char *sha256; } files[] = {
+#include "strata_files.inc"
+    };
+    if (!bin || strlen(bin) < 4 || strlen(bin) >= 1024 ||
+        bin[1] != ':' || (bin[2] != '\\' && bin[2] != '/') || strpbrk(bin, "\"\r\n")) return 0;
+    const char *name = bin;
+    for (const char *p = bin; *p; ++p) if (*p == '\\' || *p == '/') name = p + 1;
+    if (strcmp(name, files[0].name)) return 0;
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; ++i) {
+        char path[1100];
+        int len = snprintf(path, sizeof path, "%.*s%s", (int)(name-bin), bin, files[i].name);
+        if (len < 0 || (size_t)len >= sizeof path || !coord_file_matches(path, files[i].sha256))
+            return 0;
+    }
+    return 1;
+}
+
+#endif
+
 static int run_llamacpp_mode(const char *llama_bin, const char *llama_gguf,
                              int llama_port, const char *api_bind,
                              const char *api_token, uint32_t ctx_size,
@@ -7879,8 +8080,11 @@ static int run_llamacpp_mode(const char *llama_bin, const char *llama_gguf,
      * Without a state directory there is nowhere private to put the socket. We
      * do NOT quietly serve over TCP instead: refusing is the whole point of
      * having no silent fallbacks. */
+    /* The Qwen bridge always uses this private transport, including when
+     * the public coordinator permits local requests only. */
+    const int protected_engine = g_shared_mode || strata_local_only();
     char engine_sock[300] = "";
-    if (g_shared_mode) {
+    if (protected_engine) {
         if (!state_dir[0]) {
             fprintf(stderr,
                     "idletoken-coord: refuse: shared mode needs a private state "
@@ -7892,14 +8096,32 @@ static int run_llamacpp_mode(const char *llama_bin, const char *llama_gguf,
         snprintf(engine_sock, sizeof(engine_sock), "%s/engine-%d.sock",
                  state_dir, llama_port);
 
-        /* Only in shared mode: hashing the binary of a machine that serves
-         * nobody but its owner buys nothing and would just be one more thing
-         * to explain when a developer's local build "fails" a check that was
-         * never about them. */
+        /* Shared engines and the local-only Qwen runtime both use the
+         * private socket and report their executable verification status. */
         engine_integrity_check(llama_bin);
+        if (g_strata.bin) {
+            /* Preserve the original server gate. Never execute a Glimmer
+             * binary in shared mode based only on its adjacent digest. */
+            int trusted = 0;
+#ifdef _WIN32
+            if (!g_engine_unverified[0] && coord_verified_glimmer(g_strata.bin)) {
+                engine_integrity_check(g_strata.bin);
+                trusted = !g_engine_unverified[0];
+                if (!trusted) engine_integrity_check(llama_bin);
+            }
+#endif
+            if (!trusted) {
+                fprintf(stderr, "coord: optional Glimmer package unavailable or unverified; %s\n",
+                        g_strata.required ? "refusing" : "using llama.cpp");
+                if (g_strata.required) return 2;
+                g_strata.bin = NULL;
+            }
+        }
     }
 
-    printf("  mode        : llamacpp %s (engine = idletoken-server sidecar)\n",
+    if (g_strata.qwen_model)
+        printf("  mode        : Strata Qwen single-machine (native engine)\n");
+    else printf("  mode        : llamacpp %s (engine = idletoken-server sidecar)\n",
            n_peers > 0 ? "cluster (ggml-RPC + TLS)" : "single-machine");
     printf("  engine bin  : %s\n", llama_bin);
     if (cluster_args && cluster_args[0])
@@ -8064,11 +8286,12 @@ static int run_llamacpp_mode(const char *llama_bin, const char *llama_gguf,
                                     engine_sock, ctx_size, yarn_orig,
                                     g_llama_slots, g_llama_gpu_only,
                                     n_cpu_moe,
-                                    ngl_arg, cluster_args, log_path, g_shared_mode,
+                                    ngl_arg, cluster_args, log_path, protected_engine,
                                     NULL,
                                     vision_arg, mtp_enabled,
                                     candidate_mask_workspace_locked,
                                     g_mtp_draft_path[0] ? &draft : NULL,
+                                    (g_strata.muse_8k || g_strata.qwen_model) ? &g_strata : NULL,
                                     err, sizeof(err));
     if (!g_llama) {
         fprintf(stderr, "idletoken-coord: could not start the inference engine: %s\n",
@@ -8185,10 +8408,10 @@ static int run_llamacpp_mode(const char *llama_bin, const char *llama_gguf,
         g_llama_slots = fit;
     }
     infer_gate_init(g_llama_slots);
-    fprintf(stderr, "coord: llamacpp mode — HTTP API on %s, %d sequence slot(s), "
+    fprintf(stderr, "coord: %s mode — HTTP API on %s, %d sequence slot(s), "
                     "%d request worker(s), %d control worker(s) (model loading in the background; chat "
                     "answers 503 until the engine is ready). Ctrl-C to stop.\n",
-            api_bind, g_llama_slots, n_started, controls_started);
+            g_strata.qwen_model ? "strata-qwen" : "llamacpp", api_bind, g_llama_slots, n_started, controls_started);
     llama_pending_conn *header_waiting = NULL;
     time_t last_hb = 0;
     pthread_t postload_tid;
@@ -8513,7 +8736,7 @@ static int run_llamacpp_tokenizer_mode(const char *llama_bin,
         "--vocab-only --no-warmup --cache-ram 0",
         log_path,
         1, /* lock engine arguments and disable the prompt-revealing /slots */
-        NULL, NULL, 0, 0, NULL, err, sizeof(err));
+        NULL, NULL, 0, 0, NULL, NULL, err, sizeof(err));
     if (!g_llama) {
         g_tokenizer_only_mode = 0;
         fprintf(stderr,
@@ -10214,6 +10437,8 @@ static int run_llamacpp_cluster_mode(
         nodes, n_nodes, msize->mtp_enabled);
 }
 
+#include "strata_qwen.inc"
+
 int main(int argc, char **argv) {
     int proxy_helper = idletoken_platform_proxy_helper(argc, argv);
     if (proxy_helper >= 0) return proxy_helper;
@@ -10361,6 +10586,10 @@ int main(int argc, char **argv) {
          * scripts and into installed clients that we do not control, and
          * breaking them would buy nothing — the point of the rename is what a
          * USER reads in --help, not what an old script types. */
+        else if (!strcmp(a, "--strata-qwen") && i + 1 < argc)  g_strata.qwen_model = argv[++i];
+        else if (!strcmp(a, "--strata-bin") && i + 1 < argc)   g_strata.bin = argv[++i];
+        else if (!strcmp(a, "--strata-required"))              g_strata.required = 1;
+        else if (!strcmp(a, "--strata-nvfp4"))                 g_strata.nvfp4 = 1;
         else if (!strcmp(a, "--shared"))                       g_shared_mode = 1;
         else if (!strcmp(a, "--api-unix")      && i + 1 < argc) {
             snprintf(g_api_unix, sizeof(g_api_unix), "%s", argv[++i]);
@@ -10377,6 +10606,48 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--max-ram-mb")       && i + 1 < argc) max_ram_mb  = atol(argv[++i]);
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(stdout); return 0; }
         else { fprintf(stderr, "idletoken-coord: unknown argument: %s\n\n", a); usage(stderr); return 2; }
+    }
+
+    if (g_strata.qwen_model) {
+        const int local_only = strata_local_only();
+        if (local_only && (g_shared_mode || g_api_unix[0] ||
+            (ovf_url && *ovf_url) || (ovf_key && *ovf_key) ||
+            strncmp(api_bind, "127.0.0.1:", 10) || !api_bind[10] ||
+            strspn(api_bind + 10, "0123456789") != strlen(api_bind + 10) ||
+            !strtoul(api_bind + 10, NULL, 10) || strtoul(api_bind + 10, NULL, 10) > 65535)) {
+            fprintf(stderr, "coord: Flash-Next requires local loopback only (127.0.0.1:PORT), no sharing or overflow\n");
+            return 2;
+        }
+        const char *override = getenv("IDLETOKEN_LLAMA_ARGS");
+        if (!llama_bin || !*llama_bin || !llama_gguf || !*llama_gguf ||
+            g_strata.bin || g_strata.required || g_strata.nvfp4 ||
+            model_id || tokenizer_only || (!local_only && (!g_shared_mode || !g_api_unix[0])) ||
+            ctx_size != 8192 || g_mmproj_path[0] || g_mtp_draft_path[0] ||
+            (num_workers_set && num_workers > 0) || force_cluster || pair_code || create || pair_acct ||
+            (override && *override) || max_vram_mb < 0 || max_ram_mb < 0 ||
+            (getenv("IDLETOKEN_FORCE_BACKEND") && !strcmp(getenv("IDLETOKEN_FORCE_BACKEND"), "ds4"))) {
+            fprintf(stderr, "coord: --strata-qwen needs a standalone %s 8K text service with no overrides\n",
+                    local_only ? "loopback" : "shared");
+            return 2;
+        }
+    }
+    if ((g_strata.bin && (!g_strata.bin[0] || !llama_bin || !llama_gguf || tokenizer_only)) ||
+        (!g_strata.bin && (g_strata.required || g_strata.nvfp4))) {
+        fprintf(stderr, "coord: Strata requires --strata-bin, --engine-bin and --model\n");
+        return 2;
+    }
+    if (g_strata.bin) {
+#ifdef _WIN32
+        int supported = !(num_workers_set && num_workers > 0) && !g_mmproj_path[0] &&
+                        !g_mtp_draft_path[0] && !model_id;
+#else
+        int supported = 0;
+#endif
+        if (!supported) {
+            fprintf(stderr, "coord: Strata requires Windows and a standalone auto-detected text model\n");
+            if (g_strata.required) return 2;
+            g_strata.bin = NULL;
+        }
     }
 
     /* The user-facing HTTP API serves this machine only (2026-08-15). "Every
@@ -10437,7 +10708,7 @@ int main(int argc, char **argv) {
      *                          request on a provider machine; that also disables
      *                          overflow for ordinary third-party API clients and
      *                          is therefore not the product default. */
-    {
+    if (!strata_local_only()) {
         char adm_chan[400] = "", adm_local[400] = "", aerr[320] = "";
         const char *pol_env = getenv("IDLETOKEN_OVERFLOW_ORIGIN_POLICY");
         idletoken_ovf_policy pol = IDLETOKEN_OVF_ORIGIN_CAPABILITY;
@@ -10614,6 +10885,9 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "idletoken-coord: --llama-port must be 1..65535\n");
                 return 2;
             }
+            if (g_strata.qwen_model)
+                return run_strata_qwen(llama_gguf, quant, llama_port, api_bind,
+                                       api_token, max_decode, max_vram_mb, max_ram_mb);
             /* The REQUESTED window must be one of the three product tiers, and
              * this has to happen BEFORE the model-ceiling clamp below.
              *
@@ -10629,7 +10903,12 @@ int main(int argc, char **argv) {
              * ceiling, and idletoken_llama_ctx_tier_of() maps that back to the
              * slot holding its measurement. What is refused here is only an
              * off-tier value the CALLER chose. */
-            if (ctx_size && !idletoken_llama_is_ctx_tier(ctx_size)) {
+            /* Qwen is handled above. Verify the only remaining 8K profile
+             * against the actual GGUF below. */
+            const int muse_8k = ctx_size == IDLETOKEN_MUSE_CTX && !model_id &&
+                !(num_workers_set && num_workers > 0) && !force_cluster && !g_mmproj_path[0] &&
+                !g_mtp_draft_path[0] && !tokenizer_only;
+            if (ctx_size && !muse_8k && !idletoken_llama_is_ctx_tier(ctx_size)) {
                 fprintf(stderr,
                         "idletoken-coord: --ctx-size %u is not a product context "
                         "window. Exactly one of %u, %u or %u is served; those are "
@@ -10665,6 +10944,37 @@ int main(int argc, char **argv) {
                         auto_model.spec.n_vocab, auto_model.spec.ctx_max,
                         (double)auto_model.file_bytes / 1073741824.0,
                         (double)auto_model.kv_bytes_per_token / 1024.0);
+            }
+
+            if (muse_8k) {
+#ifdef _WIN32
+                if (strcmp(auto_model.arch, "muse-glimmer") ||
+                    strcmp(auto_model.id, IDLETOKEN_MUSE_ID) ||
+                    auto_model.file_bytes != IDLETOKEN_MUSE_SIZE ||
+                    (quant && strcmp(quant, IDLETOKEN_MUSE_QUANT)) ||
+                    !coord_file_matches(llama_gguf, IDLETOKEN_MUSE_SHA256)) {
+                    fprintf(stderr, "coord: 8192-token desktop profile needs the pinned Muse IQ3_XXS GGUF\n");
+                    return 2;
+                }
+                /* The hash identifies the quant even after a local rename.
+                 * Use the curated variant for consistent stats and metering. */
+                g_model = idletoken_model_get(IDLETOKEN_MUSE_ID);
+                if (!g_model) return 2;
+                quant = IDLETOKEN_MUSE_QUANT;
+                g_strata.muse_8k = 1;
+                setenv("IDLETOKEN_KV_CACHE_TYPE", "f16", 1);
+                setenv("IDLETOKEN_KV_CACHE_TYPE_V", "f16", 1);
+                setenv("IDLETOKEN_SPEC_TYPE", "none", 1);
+                setenv("IDLETOKEN_LLAMA_SLOTS", "1", 1);
+#else
+                return 2;
+#endif
+            }
+            if (g_strata.bin && !muse_8k) {
+                fprintf(stderr, "coord: Glimmer requires the verified Muse 8K profile; %s\n",
+                        g_strata.required ? "refusing" : "using llama.cpp");
+                if (g_strata.required) return 2;
+                g_strata.bin = NULL;
             }
 
             /* --- scheduler preflight (v2 WS-B2) ------------------------------
@@ -10808,14 +11118,23 @@ int main(int argc, char **argv) {
                 me.vram_usable  = rep.vram_usable;
                 me.ram_usable   = rep.ram_usable;
                 me.unified      = rep.unified_memory ? 1 : 0;
+                if (muse_8k && rep.gpu_vendor == IDLETOKEN_GPU_VENDOR_NVIDIA)
+                    me.backend = IDLETOKEN_NODE_BACKEND_CUDA;
                 /* How much of this machine's RAM its GPU can page-lock — the
                  * planner's cap on the experts the coordinator's own engine
                  * keeps in RAM (2026-09-07). The probe lives in the rpc-server
                  * binary next to the llama-server we were given; measured once
                  * and cached. On Windows, failure falls back to the verified
                  * WDDM budget instead of turning unknown into unconstrained. */
+                /* Muse is dense and all-GPU. The host expert budget cannot
+                 * affect this plan. Avoid the large first-run pinned RAM
+                 * probe while preserving the ordinary WDDM bound and caps. */
                 me.ram_pinnable = 0;
-                if (llama_bin && llama_bin[0]) {
+#ifdef _WIN32
+                if (muse_8k)
+                    me.ram_pinnable = idletoken_windows_pinnable_budget(rep.ram_total);
+#endif
+                if (!muse_8k && llama_bin && llama_bin[0]) {
                     char rpc_bin[1200];
                     const char *slash = strrchr(llama_bin, '/');
                     const char *bslash = strrchr(llama_bin, '\\');
@@ -10926,6 +11245,19 @@ int main(int argc, char **argv) {
             }
             ctx_size = ctx_capped;
 
+#ifdef _WIN32
+            if (muse_8k) {
+                if (ctx_size != IDLETOKEN_MUSE_CTX || me.backend != IDLETOKEN_NODE_BACKEND_CUDA ||
+                    me.unified || msize.n_expert || msize.mtp_enabled ||
+                    msize.candidate_mask_workspace_floor_128k) {
+                    fprintf(stderr, "coord: the Muse 8K profile requires dense text on a discrete CUDA GPU\n");
+                    return 3;
+                }
+                /* Use the same measured workspace as the worker. Do not run
+                 * a separate engine probe before the integrity checks. */
+                msize.local_compute_bytes_8k_cuda = IDLETOKEN_MUSE_CUDA_WORKSPACE;
+            }
+#endif
             idletoken_llama_plan lplan;
             if (idletoken_plan_llamacpp(&msize, &me, 1, 0, ctx_size, 0,
                                         &lplan) != 0) {
@@ -11014,6 +11346,16 @@ int main(int argc, char **argv) {
                                           IDLETOKEN_LLAMA_SLOT_CAP),
                 &me, &msize, ctx_size, "this machine");
 
+            if (g_strata.bin && lplan.mode != IDLETOKEN_MODE_GPU_ONLY) {
+                fprintf(stderr, "coord: Glimmer requires a GPU-only plan\n");
+                if (g_strata.required) return 3;
+                g_strata.bin = NULL;
+            }
+            if (g_strata.bin) {
+                g_llama_slots = 1;
+                fprintf(stderr, "coord: Strata Glimmer requested, one slot, %s prefill, %s\n",
+                    g_strata.nvfp4 ? "auto" : "MXFP8", g_strata.required ? "required" : "llama.cpp backup");
+            }
             g_ctx_display = ctx_size;
             g_llama_gpu_only = lplan.mode == IDLETOKEN_MODE_GPU_ONLY;
             if (g_llama_gpu_only)

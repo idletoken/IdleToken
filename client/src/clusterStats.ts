@@ -32,6 +32,7 @@ export interface ClusterStats {
   engine?: string; // "llamacpp"
   engine_state?: "starting" | "ready" | "restarting" | "failed";
   engine_restarts?: number;
+  inference_backend?: "strata-glimmer" | "strata-qwen" | "llama.cpp" | "unavailable" | "off";
   // What the coordinator ACTUALLY granted this launch (ctx-kv-simplification:
   // context and KV precision are automatic now, so the readback is the only
   // honest place these numbers exist — the settings no longer claim them).
@@ -147,6 +148,12 @@ export function useClusterStats(
   }, [status, baseUrl, source, modelOnly]);
 
   return stats;
+}
+
+export const LOCAL_ONLY_QWEN = "qwen3.8-flash-next";
+
+export function isStrataQwen(id?: string): boolean {
+  return id === "qwen4-35b-a3b" || id === LOCAL_ONLY_QWEN;
 }
 
 /** The served model as a value, or null while the coordinator has not said. */

@@ -1,0 +1,109 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -804,4 +804,17 @@
+ // server_context_impl (private implementation)
+ //
++
++// Used both before local admission (/apply-template) and at execution.
++// A schema or sampling constraint must never be weakened to keep Glimmer.
++static bool glimmer_needs_llama(const task_params & task, const llama_vocab * vocab) {
++    const auto & s = task.sampling;
++    for (const auto & b : s.logit_bias) {
++        if (!(s.ignore_eos && llama_vocab_is_eog(vocab, b.token) && b.bias == -INFINITY)) return true;
++    }
++    return task.n_predict == 0 || task.n_cmpl > 1 || !task.lora.empty() ||
++           !s.grammar.empty() || s.n_probs || s.min_keep || s.backend_sampling || s.reasoning_control || s.reasoning_budget_tokens >= 0 ||
++           s.mirostat || s.dry_multiplier || s.xtc_probability || s.dynatemp_range || s.typ_p != 1 ||
++           s.adaptive_target >= 0 || s.top_n_sigma >= 0 || s.penalty_repeat <= 0;
++}
+
+ struct server_context_impl {
+@@ -1503,4 +1516,20 @@
+                     }
+                     if (count == 3 && tmpl.find(" sameas false") == std::string::npos) {
++                        // The embedded tool list asks for unique(case_sensitive=true),
++                        // missing in the pinned Jinja runtime. Rewrite just this loop
++                        // using supported namespace/list operations, retaining order,
++                        // case, distinct names and the template's final sort.
++                        const std::string tools_loop =
++                            "{%- for name in rt.names | unique(case_sensitive=true) | sort(case_sensitive=true) -%}";
++                        const auto tools_at = tmpl.find(tools_loop);
++                        if (tools_at != std::string::npos) {
++                            tmpl.replace(tools_at, tools_loop.size(),
++                                "{%- set distinct_tools = namespace(names=[]) -%}"
++                                "{%- for item in rt.names -%}"
++                                "{%- if item not in distinct_tools.names -%}"
++                                "{%- set distinct_tools.names = distinct_tools.names + [item] -%}"
++                                "{%- endif -%}{%- endfor -%}"
++                                "{%- for name in distinct_tools.names | sort(case_sensitive=true) -%}");
++                        }
+                         params_base.chat_template = std::move(tmpl);
+                     }
+@@ -1821,17 +1850,6 @@
+
+         if (strata) {
+-            const auto & s = task.params.sampling;
+-            // The command protocol has no grammar or per-token logit hooks.
+-            // Reject unsupported constraints rather than silently dropping them.
+-            bool bias = false;
+-            for (const auto & b : s.logit_bias) {
+-                if (!(s.ignore_eos && llama_vocab_is_eog(vocab, b.token) && b.bias == -INFINITY)) bias = true;
+-            }
+             if (task.type != SERVER_TASK_TYPE_COMPLETION || task.tokens.empty() ||
+-                task.params.n_predict == 0 || !task.params.lora.empty() ||
+-                !s.grammar.empty() || s.n_probs || bias || s.reasoning_control ||
+-                s.reasoning_budget_tokens >= 0 || s.mirostat || s.dry_multiplier ||
+-                s.xtc_probability || s.dynatemp_range || s.typ_p != 1 ||
+-                s.adaptive_target >= 0 || s.top_n_sigma >= 0 || s.penalty_repeat <= 0) {
++                glimmer_needs_llama(task.params, vocab)) {
+                 send_error(task, "unsupported Glimmer request or constraint; use llama.cpp",
+                            ERROR_TYPE_INVALID_REQUEST);
+@@ -4692,7 +4710,5 @@
+ // a response schema without producing a sampler grammar. Never report a regular
+ // generation as a successfully constrained response.
+-static bool idletoken_strata_reject_format(const common_params & params, const json & body,
+-                                          server_res_generator & res) {
+-    if (!params.idletoken_strata_active) return false;
++static bool glimmer_needs_llama_format(const json & body) {
+     const auto specified = [](const json & obj, const char * key) {
+         return obj.contains(key) && !obj.at(key).is_null();
+@@ -4711,5 +4727,16 @@
+         (specified(body, "grammar") && body.at("grammar") != "") || forced ||
+         (body.contains("text") && nontext(body.at("text"), "format")) ||
+-        (body.contains("output_config") && nontext(body.at("output_config"), "format"))) {
++        (body.contains("output_config") && nontext(body.at("output_config"), "format")) ||
++        specified(body, "samplers") || specified(body, "grammar_triggers") ||
++        specified(body, "preserved_tokens") || specified(body, "generation_prompt") ||
++        specified(body, "logits_all") || specified(body, "post_sampling_probs")) {
++        return true;
++    }
++    return false;
++}
++
++static bool idletoken_strata_reject_format(const common_params & params, const json & body,
++                                          server_res_generator & res) {
++    if (params.idletoken_strata_active && glimmer_needs_llama_format(body)) {
+         res.error(format_error_response("Glimmer cannot enforce this output constraint. Use llama.cpp.",
+                                         ERROR_TYPE_INVALID_REQUEST));
+@@ -5164,9 +5191,19 @@
+         std::vector<raw_buffer> files; // dummy, unused
+         json body = json::parse(req.body);
++        const bool constrained = params.idletoken_strata_active && glimmer_needs_llama_format(body);
+         json data = oaicompat_chat_params_parse(
+             body,
+             meta->chat_params,
+             files);
+-        res->ok({{ "prompt", std::move(data.at("prompt")) }});
++        json result = json::object();
++        if (params.idletoken_strata_active) {
++            // Use the same parsed request, schema, defaults and vocabulary as
++            // the generation path. Never enqueue a task or sample a token here.
++            result["idletoken_requires_llama"] = (constrained ||
++                glimmer_needs_llama(server_schema::eval_llama_cmpl_schema(
++                    ctx_server.vocab, params, meta->logit_bias_eog, data), ctx_server.vocab)) ? 1 : 0;
++        }
++        result["prompt"] = std::move(data.at("prompt"));
++        res->ok(result);
+         return res;
+     };

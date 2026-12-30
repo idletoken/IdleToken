@@ -64,7 +64,7 @@ export const MODEL_DEFAULT_TIER = 0;
 export function modelCtxMax(modelId: string, want: number = DEFAULT_CONTEXT_TOKENS): number {
   try {
     const m = getManifest(modelId || DEFAULT_MODEL_ID);
-    return Math.min(want, Math.max(m.context_max || 8192, m.context_yarn_max || 0));
+    return m.service_context ?? Math.min(want, Math.max(m.context_max || 8192, m.context_yarn_max || 0));
   } catch {
     return 8192;
   }
@@ -87,7 +87,7 @@ export function modelCtxCeil(modelId: string): number {
     const m = getManifest(modelId || DEFAULT_MODEL_ID);
     return Math.min(
       PRODUCT_CONTEXT_CAP,
-      Math.max(m.context_max || 8192, m.context_yarn_max || 0),
+      m.service_context ?? Math.max(m.context_max || 8192, m.context_yarn_max || 0),
     );
   } catch {
     return 8192;
@@ -144,6 +144,8 @@ export interface AppSettings {
    *  Replaced the `longContext` boolean on 2026-09-02 when the product went
    *  from two windows to three (docs/ctx-tiers-2026-09.md). */
   ctxTokens: ContextTier;
+  /** Explicit Muse opt-in. Legacy llamaOnly values do not opt a user in. Sharing and overflow have separate controls. */
+  strataEnabled: boolean;
   resourcePreset: ResourcePreset;
   // ---- advanced: resources (precise; used when resourcePreset === "custom") ----
   maxVramMb: number; // 0 = no cap
@@ -348,6 +350,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // Exact 128K by default. 256K and 1M are explicit service choices.
   tier: MODEL_DEFAULT_TIER,
   ctxTokens: DEFAULT_CONTEXT_TOKENS,
+  strataEnabled: false,
   // Full power by default (2026-08-15, was "balanced"): the product's whole
   // promise is using this machine's idle capacity, and a fresh install that
   // silently keeps 25% back both underuses the hardware and misreports what
@@ -689,6 +692,7 @@ export function loadSettings(): AppSettings {
     // Unconditional: a hand-edited or imported file can carry any number, and
     // a window the engine has no measurement for is refused at launch.
     merged.ctxTokens = asContextTier(merged.ctxTokens);
+    merged.strataEnabled = merged.strataEnabled === true;
     delete (merged as AppSettings & { longContext?: unknown }).longContext;
     merged.overflowWaitS = 0;
     delete (merged as AppSettings & { sharingEnabled?: unknown }).sharingEnabled;
@@ -787,6 +791,9 @@ export interface EngineTuning {
   modelId: string;
   quant: string;
   ctxSize: number;
+  strataEnabled: boolean;
+  /** Only set by the explicit installed-profile action. Never persisted. */
+  strataQwen?: boolean;
   /** KV cache dtypes → coord env IDLETOKEN_KV_CACHE_TYPE / _V. Always "" since
    *  2026-08-25: the coordinator decides from the weight tier — q4_0 at 1-2 bit,
    *  q8_0 at every other quantized tier, f16 only for unquantized/unknown
@@ -913,6 +920,7 @@ export function engineTuning(
     // Exact selected service window: 128K by default, or explicit 256K / 1M.
     // Runtime may refuse it for insufficient VRAM but never silently reduces it.
     ctxSize: effectiveCtx(s),
+    strataEnabled: s.strataEnabled === true && s.modelId === "muse-glimmer-1.5-30b-gsq-rco",
     // Always empty (2026-08-25): the coordinator's auto rule decides the KV
     // dtype where the memory plan is made, so the plan and the engine's
     // -ctk/-ctv can never disagree. See the field comment above.

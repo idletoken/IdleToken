@@ -2,6 +2,7 @@
  * Keep in sync with models/<id>.json (client manifests) — same ids, same numbers.
  */
 #include "idletoken_model.h"
+#include "idletoken_muse.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -699,6 +700,11 @@ static const idletoken_model_mtp_draft QWEN3_8_27B_MTP_DRAFT = {
 };
 
 /* END CURATED STANDALONE MTP ASSETS */
+
+static const idletoken_model_variant MUSE_VARIANTS[] = {
+    { .quant = IDLETOKEN_MUSE_QUANT, .layer_weight_bytes = 9210519552ull,
+      .shared_weight_bytes = 3417255424ull, .gguf = IDLETOKEN_MUSE_GGUF },
+};
 
 static const idletoken_model_spec MODELS[] = {
 
@@ -1465,6 +1471,22 @@ static const idletoken_model_spec MODELS[] = {
         .variants = GPT_OSS_120B_VARIANTS,
         .n_variants = sizeof(GPT_OSS_120B_VARIANTS) / sizeof(GPT_OSS_120B_VARIANTS[0]),
         .default_variant = 0,
+    },
+    {
+        /* Shared bytes include the GGUF header. The measured Windows
+         * deployment has its own 8K workspace, never a synthetic 128K row. */
+        .id = IDLETOKEN_MUSE_ID,
+        .label = "Muse Glimmer 1.5 30B GSQ-RCO",
+        .backend = IDLETOKEN_BACKEND_LLAMACPP,
+        .available = 1,
+        .deployment = IDLETOKEN_DEPLOY_SINGLE_NODE,
+        .n_layers = 52, .n_embd = 6656, .hc_streams = 1, .n_vocab = 202048,
+        .layer_weight_bytes = 9210519552ull, .shared_weight_bytes = 3417255424ull,
+        .ctx_max = 1048576, .kv_kind = IDLETOKEN_KV_GQA,
+        .kv_bytes_per_token_layer = 1024,
+        .overhead_base_bytes = 1610612736ull,
+        .default_gguf = IDLETOKEN_MUSE_GGUF,
+        .variants = MUSE_VARIANTS, .n_variants = 1, .default_variant = 0,
     },
 };
 

@@ -1326,6 +1326,7 @@ fn main() {
             engine::engine_start,
             engine::engine_stop,
             engine::llamacpp_serve,
+            engine::strata_qwen_profiles,
             engine::engine_status,
             engine::engine_logs,
             engine::clear_kv_cache,

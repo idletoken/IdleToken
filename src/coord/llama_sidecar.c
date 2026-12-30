@@ -18,6 +18,7 @@
  *    coordinator's own stderr never carries engine output at all.
  */
 #include "idletoken_llama_sidecar.h"
+#include "idletoken_muse.h"
 #include "idletoken_net.h"
 
 #include <errno.h>
@@ -67,6 +68,12 @@ struct idletoken_llama {
     /* config (immutable in product; the legacy sidecar grow test rewrites
      * ctx_size / yarn_orig_ctx under the mutex before respawning) */
     char bin[512];
+    char strata_bin[1024];
+    int strata_required;
+    int strata_nvfp4;
+    int strata_active;
+    int muse_8k;
+    char qwen_model[64];
     char gguf[1024];
     char log_path[512];
     char cluster_args[LLAMA_CLUSTER_ARGS_MAX]; /* RPC placement + optional MoE overrides */
@@ -216,6 +223,7 @@ typedef struct {
     int system_error;
     int status;
     long long elapsed_ms;
+    int strata;
 } llama_health_diag;
 
 static int conn_last_error(void) {
@@ -330,7 +338,11 @@ static int llama_http_open_impl(const char *endpoint, const char *method,
         return -1;
     }
     c->status = atoi(c->buf + 9);
-    if (diag) diag->status = c->status;
+    if (diag) {
+        diag->status = c->status;
+        diag->strata = hdr_find(c->buf, hdr_end, "\r\nX-IdleToken-Backend: strata-qwen\r\n") ? 2 :
+            (hdr_find(c->buf, hdr_end, "\r\nX-IdleToken-Backend: strata-glimmer\r\n") != NULL);
+    }
 
     const char *te = hdr_find(c->buf, hdr_end, "transfer-encoding:");
     if (te && hdr_find(te, hdr_end - (size_t)(te - c->buf), "chunked"))
@@ -383,7 +395,6 @@ static int conn_recv_timed_out(void) {
 #endif
 }
 
-static int llama_health_ok(const char *endpoint);   /* defined below */
 static int llama_health_probe(const char *endpoint, llama_health_diag *diag);
 
 /* A health probe uses another connection. Data can arrive on this stream
@@ -620,7 +631,7 @@ void idletoken_llama_http_close(idletoken_llama_conn *c) {
  * mistake invalidated three measurement runs; see the header comment). */
 static int llama_health_probe(const char *endpoint, llama_health_diag *diag) {
     const long long started_ms = llama_now_ms();
-    *diag = (llama_health_diag){"connect", "none", 0, 0, 0};
+    *diag = (llama_health_diag){"connect", "none", 0, 0, 0, 0};
     idletoken_llama_conn c;
     if (llama_http_open_impl(endpoint, "GET", "/health", NULL, 0,
             LLAMA_HEALTH_TIMEOUT_MS, -1, NULL, &c, diag) != 0) {
@@ -662,10 +673,6 @@ static int llama_health_probe(const char *endpoint, llama_health_diag *diag) {
     return ok;
 }
 
-static int llama_health_ok(const char *endpoint) {
-    llama_health_diag diag;
-    return llama_health_probe(endpoint, &diag);
-}
 
 /* --- spawn ---------------------------------------------------------------- */
 
@@ -966,7 +973,11 @@ static int llama_spawn(idletoken_llama *lc) {
                      "\"%s\" --idletoken-managed -m \"%s\"%s %s%s%s%s "
                      "-ngl %s --fit off%s --reasoning auto%s%s%s%s -np %s%s%s%s",
                      lc->bin, lc->gguf, mmproj_frag, listen_args,
-                     lc->shared ? " --no-slots" : "",
+                     /* Match the measured text profile even after a switch.
+                      * Neither engine may reuse a buyer's prefix here. */
+                     lc->shared && lc->muse_8k && lc->ctx_size == IDLETOKEN_MUSE_CTX ?
+                         " --no-slots --no-cache-prompt -b 2048 -ub 2048 --no-webui --cors-origins localhost" :
+                         lc->shared ? " --no-slots" : "",
                      /* --poll 0 rides with GPU_ONLY (see the struct field);
                       * same on the POSIX path — the two must not diverge. */
                      lc->gpu_only ? " --poll 0" : "",
@@ -982,6 +993,31 @@ static int llama_spawn(idletoken_llama *lc) {
     if (n < 0 || (size_t)n >= sizeof(cmd)) {
         snprintf(lc->fail, sizeof(lc->fail), "idletoken-server command line is too long");
         return -1;
+    }
+    if (lc->qwen_model[0]) {
+        if (!lc->shared || !lc->sock_path[0] || lc->extra_args[0] ||
+            strpbrk(lc->sock_path, "\"\r\n") || strpbrk(lc->gguf, "\"\r\n")) {
+            snprintf(lc->fail, sizeof(lc->fail), "invalid Qwen service arguments");
+            return -1;
+        }
+        int len = snprintf(cmd, sizeof cmd,
+            "\"%s\" -I -S -B -X utf8 -u -m bridge --model %s --primary \"%s\" --socket \"%s\"",
+            lc->bin, lc->qwen_model, lc->gguf, lc->sock_path);
+        if (len < 0 || (size_t)len >= sizeof cmd) {
+            snprintf(lc->fail, sizeof(lc->fail), "Qwen command line is too long");
+            return -1;
+        }
+    }
+    if (lc->strata_bin[0]) {
+        size_t used = strlen(cmd);
+        int extra = snprintf(cmd + used, sizeof(cmd) - used,
+            " --idletoken-strata \"%s\"%s%s", lc->strata_bin,
+            lc->strata_required ? " --idletoken-strata-required" : "",
+            lc->strata_nvfp4 ? " --idletoken-strata-nvfp4" : "");
+        if (extra < 0 || (size_t)extra >= sizeof(cmd) - used) {
+            snprintf(lc->fail, sizeof(lc->fail), "Strata command line is too long");
+            return -1;
+        }
     }
     if (lc->extra_args[0]) {
         size_t used = strlen(cmd), need = strlen(lc->extra_args) + 2;
@@ -1025,7 +1061,15 @@ static int llama_spawn(idletoken_llama *lc) {
              * tower silently moves to whichever device registers first, an RPC
              * one in a cluster, and ONLY in shared mode, i.e. only while
              * holding somebody else's image. llama_sidecar_test covers it. */
-            if (!idletoken_llama_env_keep(p)) continue;
+            if (lc->qwen_model[0]) {
+                static const char *allow[] = {"SYSTEMROOT=", "WINDIR=", "SYSTEMDRIVE=",
+                    "TEMP=", "TMP=", "USERPROFILE=", "HOME=", "LOCALAPPDATA=", "APPDATA=",
+                    "COMSPEC=", "NUMBER_OF_PROCESSORS=", "PROCESSOR_ARCHITECTURE="};
+                int permit = 0;
+                for (size_t i = 0; i < sizeof allow / sizeof allow[0]; ++i)
+                    if (!_strnicmp(p, allow[i], strlen(allow[i]))) { permit = 1; break; }
+                if (!permit) continue;
+            } else if (!idletoken_llama_env_keep(p)) continue;
             size_t n2 = strlen(p) + 1;
             memcpy(child_env + off, p, n2);
             off += n2;
@@ -1546,6 +1590,7 @@ static void *llama_monitor(void *arg) {
             continue;
         }
 
+        const char *worker_name = lc->qwen_model[0] ? "strata-qwen" : "idletoken-server";
         /* 1. Reap. A dead child moves STARTING/READY -> RESTARTING or FAILED. */
         if (lc->pid > 0) {
 #ifdef _WIN32
@@ -1555,6 +1600,14 @@ static void *llama_monitor(void *arg) {
             char how[48];
             if (dead) {
                 GetExitCodeProcess(lc->child_handle, &code);
+                /* A lost stream must fail exactly once. The normal supervisor
+                 * restarts a fresh llama.cpp server for subsequent requests.
+                 * Never resubmit a partially consumed or billable request. */
+                if (lc->strata_bin[0] && !lc->strata_required) {
+                    lc->strata_bin[0] = '\0';
+                    fprintf(stderr, "coord: Strata sidecar exited (%lu); "
+                                    "restarting with llama.cpp, no replay\n", (unsigned long)code);
+                }
                 snprintf(how, sizeof(how), "exit code %lu", (unsigned long)code);
                 CloseHandle(lc->child_handle);
                 lc->child_handle = NULL;
@@ -1585,9 +1638,9 @@ static void *llama_monitor(void *arg) {
                 if (lc->quick_restarts >= LLAMA_MAX_QUICK_RESTARTS) {
                     lc->state = IDLETOKEN_LLAMA_FAILED;
                     snprintf(lc->fail, sizeof(lc->fail),
-                             "idletoken-server kept crashing (%d quick restarts, last: %s); "
+                             "%s kept crashing (%d quick restarts, last: %s); "
                              "a restart will not help — check the engine log",
-                             lc->quick_restarts, how);
+                             worker_name, lc->quick_restarts, how);
                     fprintf(stderr, "coord: llama-sidecar: %s (%s)\n",
                             lc->fail, lc->log_path);
                 } else {
@@ -1597,9 +1650,9 @@ static void *llama_monitor(void *arg) {
                     lc->restart_due_ms = now + delay_s * 1000;
                     lc->state = IDLETOKEN_LLAMA_RESTARTING;
                     fprintf(stderr,
-                            "coord: llama-sidecar: idletoken-server exited (%s); "
+                            "coord: llama-sidecar: %s exited (%s); "
                             "restarting in %llds (attempt %d/%d)\n",
-                            how, delay_s, lc->quick_restarts, LLAMA_MAX_QUICK_RESTARTS);
+                            worker_name, how, delay_s, lc->quick_restarts, LLAMA_MAX_QUICK_RESTARTS);
                 }
             }
         }
@@ -1609,8 +1662,8 @@ static void *llama_monitor(void *arg) {
             if (llama_spawn(lc) == 0) {
                 lc->restarts_total++;
                 lc->state = IDLETOKEN_LLAMA_STARTING;
-                fprintf(stderr, "coord: llama-sidecar: respawned idletoken-server "
-                                "(pid %lld), waiting for /health\n", lc->pid);
+                fprintf(stderr, "coord: llama-sidecar: respawned %s "
+                                "(pid %lld), waiting for /health\n", worker_name, lc->pid);
             } else {
                 /* The binary itself is gone/broken now — retrying cannot fix
                  * that, and it is a different failure than a crashing model. */
@@ -1622,12 +1675,33 @@ static void *llama_monitor(void *arg) {
         /* 3. Readiness probe while STARTING. Probing holds the mutex, which is
          * fine: /health on loopback answers in microseconds even mid-load. */
         if (lc->state == IDLETOKEN_LLAMA_STARTING && lc->pid > 0) {
-            if (llama_health_ok(lc->endpoint)) {
+            llama_health_diag diag;
+            if (llama_health_probe(lc->endpoint, &diag)) {
+                if ((lc->qwen_model[0] != 0) != (diag.strata == 2) ||
+                    (lc->strata_required && diag.strata != 1) ||
+                    (diag.strata == 1 && !lc->strata_bin[0])) {
+                    /* Never claim a strict backend is ready from another
+                     * engine's health response, including after failover. */
+                    llama_kill_child(lc);
+                    lc->state = IDLETOKEN_LLAMA_FAILED;
+                    snprintf(lc->fail, sizeof(lc->fail), "unexpected inference backend on %s",
+                             lc->endpoint);
+                    fprintf(stderr, "coord: %s\n", lc->fail);
+                    pthread_mutex_unlock(&lc->mu);
+                    llama_sleep_ms(LLAMA_POLL_MS);
+                    continue;
+                }
+                lc->strata_active = diag.strata == 1;
+                /* A failed handshake already fell back inside the server.
+                 * Do not try the same broken worker again on a later crash. */
+                if (!diag.strata) lc->strata_bin[0] = '\0';
+                fprintf(stderr, "coord: active inference backend: %s\n",
+                        diag.strata == 2 ? "strata-qwen" : diag.strata ? "strata-glimmer" : "llama.cpp");
                 lc->state = IDLETOKEN_LLAMA_READY;
                 lc->became_ready_ms = llama_now_ms();
-                fprintf(stderr, "coord: llama-sidecar: idletoken-server ready on "
+                fprintf(stderr, "coord: llama-sidecar: %s ready on "
                                 "%s (%.1fs to load)\n",
-                        lc->endpoint,
+                        worker_name, lc->endpoint,
                         (double)(lc->became_ready_ms - lc->spawned_ms) / 1000.0);
             }
         }
@@ -1713,6 +1787,45 @@ static long long llama_slot_action(const char *endpoint, int slot,
     }
     free(resp);
     return count;
+}
+
+/* Only the caller holding the one local generation slot and the coordinator's
+ * exclusive tokenizer lock can request this transition. No request has been
+ * submitted for generation. Do not save prompts, change the plan, spend the
+ * crash budget or retry generation. The monitor still owns /health. */
+int idletoken_llama_use_backup(idletoken_llama *lc) {
+    if (!lc) return -1;
+    pthread_mutex_lock(&lc->mu);
+    if (lc->state != IDLETOKEN_LLAMA_READY || lc->stop || lc->strata_required ||
+        lc->n_parallel != 1 || lc->fatal[0]) {
+        pthread_mutex_unlock(&lc->mu);
+        return -1;
+    }
+    if (!lc->strata_active) {
+        pthread_mutex_unlock(&lc->mu);
+        return 0;
+    }
+    fprintf(stderr, "coord: request needs llama.cpp; switching before generation, no KV transfer\n");
+    llama_kill_child(lc);
+    lc->strata_bin[0] = '\0';
+    lc->strata_active = 0;
+    if (llama_spawn(lc) != 0) {
+        lc->state = IDLETOKEN_LLAMA_FAILED;
+        pthread_mutex_unlock(&lc->mu);
+        return -1;
+    }
+    lc->state = IDLETOKEN_LLAMA_STARTING;
+    pthread_mutex_unlock(&lc->mu);
+
+    const long long deadline = llama_now_ms() + 120000;
+    do {
+        const idletoken_llama_state state = idletoken_llama_get_state(lc);
+        if (state != IDLETOKEN_LLAMA_STARTING)
+            return state == IDLETOKEN_LLAMA_READY &&
+                   !strcmp(idletoken_llama_backend(lc), "llama.cpp") ? 0 : -1;
+        llama_sleep_ms(100);
+    } while (llama_now_ms() < deadline);
+    return -1;
 }
 
 int idletoken_llama_grow(idletoken_llama *lc, uint32_t new_ctx,
@@ -1881,6 +1994,7 @@ idletoken_llama *idletoken_llama_start(const char *bin, const char *gguf,
                                        int mtp_enabled,
                                        int candidate_mask_workspace_locked,
                                        const idletoken_llama_mtp_draft *draft,
+                                       const idletoken_strata_config *strata,
                                        char *err, size_t err_cap) {
     /* A tower without a device is refused, never defaulted. The default would
      * be the engine's own first-registered GPU, which in a cluster is a remote
@@ -1906,6 +2020,34 @@ idletoken_llama *idletoken_llama_start(const char *bin, const char *gguf,
     if (!lc) {
         if (err_cap) snprintf(err, err_cap, "out of memory");
         return NULL;
+    }
+    /* A model ceiling can clamp ordinary launches to 8K. Only the
+     * coordinator's verified Muse profile gets the matching batch flags. */
+    lc->muse_8k = strata && strata->muse_8k && ctx_size == IDLETOKEN_MUSE_CTX;
+    if (strata && strata->qwen_model) {
+        if (strata->bin || lc->muse_8k || !shared || !engine_sock ||
+            (strcmp(strata->qwen_model, "qwen4-35b-a3b") &&
+             strcmp(strata->qwen_model, "qwen3.8-flash-next"))) {
+            if (err_cap) snprintf(err, err_cap, "invalid Qwen profile");
+            free(lc);
+            return NULL;
+        }
+        snprintf(lc->qwen_model, sizeof lc->qwen_model, "%s", strata->qwen_model);
+    }
+    if (strata && strata->bin) {
+        const char *path = strata->bin;
+        size_t len = strlen(path);
+        if (!lc->muse_8k || len < 4 || len >= sizeof(lc->strata_bin) || path[1] != ':' ||
+            (path[2] != '\\' && path[2] != '/') || path[len-1] == '\\' ||
+            strpbrk(path, "\"\r\n") || n_parallel != 1 || !gpu_only ||
+            (cluster_args && cluster_args[0]) || n_cpu_moe || draft || vision) {
+            if (err_cap) snprintf(err, err_cap, "Strata needs a local absolute path and one GPU-only text slot");
+            free(lc);
+            return NULL;
+        }
+        memcpy(lc->strata_bin, path, len + 1);
+        lc->strata_required = strata->required;
+        lc->strata_nvfp4 = strata->nvfp4;
     }
     if (draft) {
         if (strlen(draft->path) >= sizeof lc->mtp_draft_path || strlen(draft->device) >= sizeof lc->mtp_draft_device) {
@@ -2207,6 +2349,16 @@ idletoken_llama_state idletoken_llama_get_state(idletoken_llama *lc) {
     idletoken_llama_state st = lc->state;
     pthread_mutex_unlock(&lc->mu);
     return st;
+}
+
+const char *idletoken_llama_backend(idletoken_llama *lc) {
+    if (!lc) return "off";
+    pthread_mutex_lock(&lc->mu);
+    const char *name = lc->state != IDLETOKEN_LLAMA_READY ? "unavailable" :
+                       lc->qwen_model[0] ? "strata-qwen" :
+                       lc->strata_active ? "strata-glimmer" : "llama.cpp";
+    pthread_mutex_unlock(&lc->mu);
+    return name;
 }
 
 int idletoken_llama_restart_count(idletoken_llama *lc) {

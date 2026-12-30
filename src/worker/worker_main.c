@@ -11,6 +11,7 @@
 #include "idletoken_nodecrypt.h"
 #include "idletoken_privacy.h"   /* idletoken_secure_zero */
 #include "idletoken_model.h"
+#include "idletoken_muse.h"
 #include "idletoken_resource.h"
 #include "idletoken_advise.h"
 #include "idletoken_modelsize.h"
@@ -1988,7 +1989,13 @@ int main(int argc, char **argv) {
         if (pj_quant && !strcmp(pj_quant, "-")) pj_quant = NULL;
         const char *gguf = (pj_gguf && strcmp(pj_gguf, "-")) ? pj_gguf : NULL;
         const uint32_t ctx = (uint32_t)strtoul(pj_ctx, NULL, 10);
-        if (!idletoken_llama_is_ctx_tier(ctx)) {
+        const int muse = !strcmp(spec->id, IDLETOKEN_MUSE_ID);
+        if (muse && (ctx != IDLETOKEN_MUSE_CTX ||
+                     (pj_quant && strcmp(pj_quant, IDLETOKEN_MUSE_QUANT)))) {
+            fprintf(stderr, "idletoken-worker: Muse requires IQ3_XXS, 8192 tokens\n");
+            return 2;
+        }
+        if (!muse && !idletoken_llama_is_ctx_tier(ctx)) {
             fprintf(stderr, "idletoken-worker: --plan-json needs a product context "
                             "tier (131072, 262144 or 1048576), not %s\n", pj_ctx);
             return 2;
@@ -2014,6 +2021,10 @@ int main(int argc, char **argv) {
             int wbits = pj_quant && pj_quant[0]
                 ? idletoken_quant_weight_bits(pj_quant) : 0;
             if (!wbits && gguf) wbits = idletoken_quant_bits_from_path(gguf);
+            if (muse) {
+                wbits = 16; /* FP16 KV on both backends, including fallback */
+                size.local_compute_bytes_8k_cuda = IDLETOKEN_MUSE_CUDA_WORKSPACE;
+            }
             const double scale =
                 idletoken_llama_kv_growth_scale_for_weight(wbits);
             if (scale != 1.0)
@@ -2049,6 +2060,10 @@ int main(int argc, char **argv) {
         }
         if (n < 1) {
             fprintf(stderr, "idletoken-worker: --plan-json needs at least one node\n");
+            return 2;
+        }
+        if (muse && (n != 1 || nodes[0].backend != IDLETOKEN_NODE_BACKEND_CUDA)) {
+            fprintf(stderr, "idletoken-worker: Muse requires a single CUDA node\n");
             return 2;
         }
         idletoken_llama_plan plan;

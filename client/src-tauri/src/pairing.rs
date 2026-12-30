@@ -85,6 +85,9 @@ pub struct Tuning {
     /// Exact product context window (128K by default, or explicit 256K / 1M) passed to coord
     /// `--ctx-size` for the runtime VRAM admission check.
     ctx_size: u32,
+    /// Positive opt-ins, absent in old clients. Never sent to the roster.
+    strata_enabled: bool,
+    strata_qwen: bool,
     /// KV cache dtypes (settings "KV cache precision") → the coordinator's
     /// IDLETOKEN_KV_CACHE_TYPE / _V environment variables. Empty = engine
     /// default (f16). Env, not argv, to match the coordinator's existing knob;
@@ -184,6 +187,11 @@ pub struct OverflowTuning {
 }
 
 fn apply_overflow_tuning(tuning: &mut Tuning, latest: OverflowTuning) {
+    let latest = if tuning.model_id == crate::engine::LOCAL_ONLY_QWEN {
+        OverflowTuning::default()
+    } else {
+        latest
+    };
     // The credentials go over whenever the account has them, switched on or
     // not. That is what makes the switch a switch: the coordinator holds the
     // capability and is told, at any moment, whether to use it.
@@ -227,6 +235,8 @@ impl Default for Tuning {
             model_id: "deepseek-v4-flash".into(),
             quant: String::new(),
             ctx_size: 131072,
+            strata_enabled: false,
+            strata_qwen: false,
             kv_cache_k: String::new(),
             kv_cache_v: String::new(),
             max_decode: default_max_decode(),
@@ -1064,8 +1074,13 @@ fn snapshot_json(inner: &Inner) -> Value {
         })
         .collect();
     json!({
-        // Account mode: the derived secret is not a shareable code — hide it.
-        "code": if locally_closed || inner.account_mode { &None } else { &inner.code },
+        // Account secrets and standalone-only profiles have no join code.
+        "code": if locally_closed || inner.account_mode || inner.tuning.strata_qwen
+            || inner.tuning.model_id == crate::engine::MUSE_GLIMMER {
+            &None
+        } else {
+            &inner.code
+        },
         "accountMode": inner.account_mode && !locally_closed,
         "peers": peers,
         // Fail closed on old snapshot shapes: the TypeScript side treats an
@@ -1655,7 +1670,9 @@ fn usage_cap_args(tuning: &Tuning) -> Vec<String> {
 /// flags instead of surfacing why -- the user would see sharing "on" in the
 /// panel and a machine that never borrows.
 fn overflow_args(tuning: &Tuning) -> Vec<String> {
-    if tuning.overflow_url.is_empty() || tuning.overflow_key.is_empty() {
+    if tuning.model_id == crate::engine::LOCAL_ONLY_QWEN
+        || tuning.overflow_url.is_empty() || tuning.overflow_key.is_empty()
+    {
         return Vec::new();
     }
     // The coordinator has no TLS client and refuses https:// at startup —
@@ -1702,7 +1719,9 @@ fn secret_env(tuning: &Tuning) -> Vec<(String, String)> {
     if !tuning.api_token.is_empty() {
         env.push(("IDLETOKEN_API_TOKEN".into(), tuning.api_token.clone()));
     }
-    if !tuning.overflow_url.is_empty() && !tuning.overflow_key.is_empty() {
+    if tuning.model_id != crate::engine::LOCAL_ONLY_QWEN
+        && !tuning.overflow_url.is_empty() && !tuning.overflow_key.is_empty()
+    {
         env.push(("IDLETOKEN_OVERFLOW_KEY".into(), tuning.overflow_key.clone()));
     }
     // Not secrets — they ride here because this is the one env channel every
@@ -1779,21 +1798,9 @@ fn materialize_engine(app: &AppHandle) {
                 return;
             }
         };
-        let host = bind_host(&tuning); // "Bind interface / IP", else 0.0.0.0
+        let local_only = tuning.model_id == crate::engine::LOCAL_ONLY_QWEN;
+        let host = if local_only { "127.0.0.1".into() } else { bind_host(&tuning) };
         let mut coord_args = vec![
-            // Hardened engine, always — not only once someone presses "share
-            // compute". The flags that keep a buyer's prompt unreadable on this
-            // machine (engine args locked, unix-socket link, binary digest
-            // checked) are all fixed when the engine process starts, and
-            // sharing is turned on long after the cluster is up. Deciding it
-            // here means starting to share costs no restart and needs no
-            // sentence explaining why the model has to reload.
-            //
-            // It takes nothing away from local use: IDLETOKEN_LLAMA_ARGS is a
-            // development variable that no client user sets, and anyone who
-            // wants it runs the coordinator from a shell, where --shared stays
-            // opt-in. See docs/shared-mode-plan-2026-08.md P0-1.
-            "--shared".into(),
             "--bind".into(),
             format!("{host}:{COORD_PORT}"),
             "--llama-server-bin".into(),
@@ -1813,30 +1820,20 @@ fn materialize_engine(app: &AppHandle) {
             "--max-decode".into(),
             tuning.max_decode.to_string(),
         ];
-        // Shared mode's second door — the SAME one llamacpp_serve opens, and
-        // missing here until 2026-08-21. The comment above says this engine is
-        // hardened "always, not only once someone presses share compute", and
-        // lists "unix-socket link" among the flags that do it; that flag was
-        // simply never passed. The result was a cluster-path engine that looked
-        // hardened and had no socket, so switching sharing on produced
-        //   platform-agent: refuse: --coord-unix ...\coord-api.sock is not
-        //   accepting connections
-        // and the agent stopped — correctly, since it will not put a buyer's
-        // prompt on loopback TCP where this machine's owner can read it. The
-        // agent was right; the door was missing.
-        //
-        // Taken from engine.rs rather than rebuilt here: the coordinator and
-        // the agent must agree on this path, and a second derivation is the
-        // kind of copy that drifts silently.
-        let coord_socket = match crate::engine::coord_api_socket() {
-            Ok(sock) => sock,
-            Err(e) => {
-                eprintln!("[pairing] coordinator start refused: {e}");
-                return;
-            }
-        };
-        coord_args.push("--api-unix".into());
-        coord_args.push(coord_socket);
+        // Keep shared-mode hardening and the private socket even when
+        // sharing is toggled off. Flash-Next alone must never expose this door.
+        if !local_only {
+            let coord_socket = match crate::engine::coord_api_socket() {
+                Ok(sock) => sock,
+                Err(e) => {
+                    eprintln!("[pairing] coordinator start refused: {e}");
+                    return;
+                }
+            };
+            coord_args.push("--shared".into());
+            coord_args.push("--api-unix".into());
+            coord_args.push(coord_socket);
+        }
         // The vision tower. Empty for a text-only model, and also for a vision
         // model whose tower the user declined to download — the coordinator
         // then says so at startup and the engine refuses image requests in its
@@ -1881,6 +1878,13 @@ fn materialize_engine(app: &AppHandle) {
             coord_args.push(engine_code);
         }
         coord_args.extend(overflow_args(&tuning));
+        crate::engine::append_inference_backend(
+            &mut coord_args,
+            &tuning.model_id,
+            tuning.ctx_size,
+            tuning.strata_enabled,
+            tuning.strata_qwen,
+        );
         // Credentials go through the environment, never argv (A-P0-4).
         if let Err(e) =
             crate::engine::start_engine(app, "coordinator".into(), coord_args, secret_env(&tuning))
@@ -3469,6 +3473,22 @@ pub fn pairing_create(
     if !model_path_ready(&model_path) {
         return Err("[WEIGHTS_NOT_DOWNLOADED] selected GGUF is not ready".into());
     }
+    let tuning = tuning.unwrap_or_default();
+    let native = tuning.strata_qwen;
+    let standalone = native || tuning.model_id == crate::engine::MUSE_GLIMMER;
+    if native != crate::engine::is_strata_qwen(&tuning.model_id)
+        || (standalone && (tuning.ctx_size != 8192 || account == Some(true)))
+        || (native && (!mmproj_path.as_deref().unwrap_or_default().is_empty()
+            || !mtp_draft_path.as_deref().unwrap_or_default().is_empty()
+            || !crate::engine::matches_installed_qwen(
+                &crate::engine::strata_qwen_profiles(),
+                &tuning.model_id,
+                &tuning.quant,
+                &model_path,
+            )))
+    {
+        return Err("Select an installed Strata profile with its original weights".into());
+    }
     let generation;
     let discovery_port;
     {
@@ -3500,7 +3520,7 @@ pub fn pairing_create(
             inner.self_device_id = device_id();
         }
         let self_device = inner.self_device_id.clone();
-        inner.tuning = tuning.unwrap_or_default();
+        inner.tuning = tuning;
         discovery_port = inner.tuning.discovery_port;
         // The hardware probe normally runs before the user creates a cluster.
         // Preserve that already-known observation instead of resetting the
@@ -3542,9 +3562,16 @@ pub fn pairing_create(
             quant,
         }];
     }
+    if standalone {
+        // An agent from the previous deployment can survive a normal Leave.
+        // Do not let it reattach with stale model and billing metadata.
+        crate::engine::platform_agent_stop(app.clone())?;
+    }
     emit_snapshot(&app);
-    ensure_pairing_firewall(discovery_port);
-    spawn_creator_tasks(app, generation, code, discovery_port);
+    if !standalone {
+        ensure_pairing_firewall(discovery_port);
+        spawn_creator_tasks(app, generation, code, discovery_port);
+    }
     Ok(())
 }
 
@@ -3561,6 +3588,9 @@ pub fn pairing_join(
     tuning: Option<Tuning>,
     account: Option<bool>,
 ) -> Result<(), String> {
+    if tuning.as_ref().is_some_and(|t| t.strata_qwen || crate::engine::is_strata_qwen(&t.model_id)) {
+        return Err("Installed Strata models require standalone mode".into());
+    }
     let generation;
     let discovery_port;
     {
@@ -3658,6 +3688,16 @@ pub fn pairing_start(
             // ERROR_KEYS in client/src/i18n.ts): the UI translates the code,
             // logs keep the English sentence.
             return Err("[PAIR_NOT_CREATOR] only the cluster creator can start it".into());
+        }
+        if inner.tuning.strata_qwen
+            && (allow_solo != Some(true) || inner.peers.len() != 1
+                || model_path.as_deref() != Some(inner.model_path.as_str())
+                || !crate::engine::matches_installed_qwen(
+                    &crate::engine::strata_qwen_profiles(), &inner.tuning.model_id,
+                    &inner.tuning.quant, &inner.model_path,
+                ))
+        {
+            return Err("Start the installed Strata profile on this machine only".into());
         }
         // The user can change this beside the Start button, after pairing_create
         // captured the rest of the tuning. Apply both the on and off shapes;
@@ -3862,8 +3902,10 @@ pub fn pairing_report_memory(
 
 #[tauri::command]
 pub fn pairing_leave(app: AppHandle, state: State<'_, Pairing>) -> Result<(), String> {
+    let standalone;
     let closing = {
         let mut inner = state.0.lock().unwrap();
+        standalone = inner.tuning.strata_qwen || inner.tuning.model_id == crate::engine::MUSE_GLIMMER;
         let has_remote_members = inner.peers.iter().any(|p| !p.is_self);
         if inner.mode == Mode::Creator && has_remote_members {
             // Keep the current generation's roster socket and member tokens
@@ -3912,7 +3954,10 @@ pub fn pairing_leave(app: AppHandle, state: State<'_, Pairing>) -> Result<(), St
             None
         }
     };
-    // Leaving the cluster also stops this machine's engine process.
+    // A standalone profile's agent must not survive a change of model.
+    if standalone {
+        crate::engine::platform_agent_stop(app.clone())?;
+    }
     let _ = crate::engine::stop_engine(&app);
     emit_snapshot(&app);
     if let Some((generation, grace)) = closing {
@@ -4328,6 +4373,35 @@ mod pairing_settings_tests {
         assert_eq!(usage_cap_args(&only_vram), vec!["--max-vram-mb", "4096"]);
         let only_ram = tuning(|t| t.max_ram_mb = 12288);
         assert_eq!(usage_cap_args(&only_ram), vec!["--max-ram-mb", "12288"]);
+    }
+
+    #[test]
+    fn strata_is_off_for_old_and_missing_settings() {
+        for payload in [json!({}), json!({"llamaOnly":false}), json!({"llamaOnly":true})] {
+            let t: Tuning = serde_json::from_value(payload).unwrap();
+            assert!(!t.strata_enabled && !t.strata_qwen);
+        }
+        let t: Tuning = serde_json::from_value(json!({"strataEnabled":true})).unwrap();
+        assert!(t.strata_enabled && !t.strata_qwen);
+    }
+
+    #[test]
+    fn flash_next_excludes_borrowing_even_after_launch_refresh() {
+        let mut t = tuning(|t| {
+            t.model_id = crate::engine::LOCAL_ONLY_QWEN.into();
+            t.overflow_url = "https://example.invalid".into();
+            t.overflow_key = "test".into();
+            t.overflow_enabled = true;
+        });
+        assert!(overflow_args(&t).is_empty());
+        assert!(secret_env(&t).is_empty());
+        apply_overflow_tuning(&mut t, OverflowTuning {
+            enabled: true,
+            overflow_url: "https://example.invalid".into(),
+            overflow_key: "test".into(),
+            ..OverflowTuning::default()
+        });
+        assert!(!t.overflow_enabled && t.overflow_url.is_empty() && t.overflow_key.is_empty());
     }
 
     /// Overflow travels as a pair. One half without the other would ask the

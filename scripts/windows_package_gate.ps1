@@ -26,6 +26,10 @@ try {
     $apps = @(Get-ChildItem -LiteralPath $payload -Filter idletoken-client.exe -Recurse)
     if ($apps.Count -ne 1) { throw 'Expected exactly one packaged desktop client.' }
     $app = $apps[0].Directory.FullName
+    if ($env:IDLETOKEN_STRATA_GLIMMER_DIR -or (Test-Path -LiteralPath "$app\strata-glimmer")) {
+        . "$PSScriptRoot\strata\windows_package.ps1"
+        Test-GlimmerPackage -Source "$app\strata-glimmer"
+    }
     $names = @('idletoken-client','idletoken-coord','idletoken-worker',
         'idletoken-platform-agent','idletoken-server','idletoken-rpc-server','idletoken-installer-helper')
     $files = @()
