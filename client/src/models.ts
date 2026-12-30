@@ -7,6 +7,7 @@
 // engine backend that can run it); no UI or planner changes.
 import dsv4 from "../../models/deepseek-v4-flash.json";
 import dsv4pro from "../../models/deepseek-v4-pro.json";
+import museGlimmer from "../../models/muse-glimmer-1.5-30b-gsq-rco.json";
 import qwen38b from "../../models/qwen3-8b.json";
 import qwen3508b from "../../models/qwen3.5-0.8b.json";
 import qwen352b from "../../models/qwen3.5-2b.json";
@@ -98,6 +99,9 @@ export interface ModelManifest {
   layer_weight_bytes: number;
   shared_weight_bytes: number;
   context_max: number;
+  /** A measured service window can be smaller than the training ceiling. */
+  service_context?: number;
+  compute_bytes_8k_cuda?: number;
   /** Curated/validated YaRN-extended window (Qwen publishes 4x configs);
    *  absent/0 = the trained window is the hard ceiling. */
   context_yarn_max?: number;
@@ -246,7 +250,7 @@ const MANIFESTS = [
   dsv4, dsv4pro,
   qwen3508b, qwen352b, qwen354b, qwen359b, qwen3527b, qwen3535ba3b,
   qwen35122ba10b, qwen35397ba17b, qwen38b, qwen3827b,
-  glm52, kimiK25, gptOss20b, gptOss120b,
+  glm52, kimiK25, gptOss20b, gptOss120b, museGlimmer,
 ] as ModelManifest[];
 
 /** Parameter counts only — "304B · 13B active", nothing else. The manifest's
@@ -294,7 +298,7 @@ function toSpec(m: ModelManifest): ModelSpec {
     approxWeightsBytes: m.layer_weight_bytes + m.shared_weight_bytes,
     available: m.available,
     backend: m.backend,
-    contextMax: Math.max(m.context_max, m.context_yarn_max || 0),
+    contextMax: m.service_context ?? Math.max(m.context_max, m.context_yarn_max || 0),
     note: m.note,
   };
 }
@@ -330,7 +334,8 @@ const DELISTED_FAMILIES = new Set(["qwen3"]);
  * excluded here for the same reason, even though the engine CAN run them.
  */
 export const AVAILABLE_MODELS: ModelSpec[] = MODELS.filter(
-  (m) => m.available && !DELISTED_FAMILIES.has(m.family)
+  (m) => m.available && !DELISTED_FAMILIES.has(m.family) &&
+    (m.id !== museGlimmer.id || (typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)))
 );
 
 /**
@@ -381,6 +386,7 @@ const BRAND_OF: { family: string; id: string; label: string }[] = [
   { family: "deepseek", id: "deepseek-v4", label: "DeepSeek V4" },
   { family: "gpt-oss", id: "gpt-oss", label: "GPT-OSS" },
   { family: "kimi", id: "kimi", label: "Kimi" },
+  { family: "muse-glimmer", id: "muse-glimmer", label: "Muse Glimmer" },
   { family: "glm", id: "glm", label: "GLM" },
 ];
 
@@ -651,6 +657,9 @@ export function computeBytesFor(
   backend: NodeBackend = "unknown",
   quant = "",
 ): number {
+  if (man.service_context === 8192) {
+    return ctx === 8192 && backend === "cuda" ? man.compute_bytes_8k_cuda ?? 0 : 0;
+  }
   const kv = kvTierForQuant(quant);
   const at = (a: number[] | undefined) => a?.[kv] ?? 0;
   // Mirrors idletoken_llama_ctx_tier_of(): a model whose ceiling falls between
@@ -758,7 +767,8 @@ export function mtpBytesForContext(
  * automatic KV tier. Fixed recurrent/compressor state stays f32 and is not
  * scaled with K/V dtype. */
 export function kvBytesForContext(m: ModelManifest, ctx: number, quant: string): number {
-  const scale = kvGrowthScale(quant);
+  // The measured Muse profile uses FP16 KV on both engines.
+  const scale = m.service_context === 8192 ? 1 : kvGrowthScale(quant);
   if (m.kv.raw_bytes_per_cell) {
     const raw = m.kv.raw_bytes_per_cell * ctx;
     const csa = (m.kv.csa_bytes_per_cell ?? 0) * roundCells256(Math.ceil(ctx / 4));
@@ -1255,7 +1265,8 @@ export function pickBestFittingModel(
   mem: { vram_usable: number; ram_usable: number; unified_memory: boolean },
   ctx: number
 ): { modelId: string; quant: string } {
-  const usable = AVAILABLE_MODELS;
+  // An experimental fixed window is only available through explicit selection.
+  const usable = AVAILABLE_MODELS.filter(m => m.id !== museGlimmer.id);
   if (usable.length === 0) return { modelId: DEFAULT_MODEL_ID, quant: defaultQuant(DEFAULT_MODEL_ID) };
   const bytes = (m: ModelSpec) => weightsBytesForQuant(m, defaultQuant(m.id));
   const desc = [...usable].sort((a, b) => bytes(b) - bytes(a));

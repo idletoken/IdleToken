@@ -74,6 +74,22 @@ try {
         $config.bundle.windows.nsis = @{compression='zlib'}
         Write-Output 'WINDOWS_PACKAGE: fast validation package, not a final LZMA release.'
     }
+    # The normal build stays self-contained. Only a selected, pinned
+    # package adds the worker to the Windows installer, in its own DLL directory.
+    if ($env:IDLETOKEN_STRATA_GLIMMER_DIR) {
+        . "$PSScriptRoot\strata\windows_package.ps1"
+        $glimmer = Copy-GlimmerPackage -Source $env:IDLETOKEN_STRATA_GLIMMER_DIR -Destination "$runtime\strata-glimmer"
+        if (-not $config.bundle) { $config.bundle = @{} }
+        $resources = @{}
+        $base = Get-Content -LiteralPath "$RepoRoot\client\src-tauri\tauri.windows.conf.json" -Raw | ConvertFrom-Json
+        foreach ($item in $base.bundle.resources.PSObject.Properties) {
+            $resources[$item.Name] = $item.Value
+        }
+        foreach ($item in $glimmer) {
+            $resources["runtime/windows/strata-glimmer/$item"] = "strata-glimmer/$item"
+        }
+        $config.bundle.resources = $resources
+    }
     [IO.File]::WriteAllText("$build\tauri-config.json", ($config | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
     Write-Output 'WINDOWS_RELEASE_PREPARE_OK'
 } catch {

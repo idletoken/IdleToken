@@ -18,6 +18,15 @@ llama.cpp — IdleToken distributes a modified version of this inference engine.
     licenses/llamacpp-MIT.txt inside the installers
     Upstream: https://github.com/ggml-org/llama.cpp
 
+Strata — optional local inference backend for Windows.
+    Copyright (c) 2026 Niko1221 and the Strata contributors
+    MIT License — full text in docs/licenses/Strata-MIT.txt
+    Upstream: https://github.com/Niko1221/Strata
+    Source revision: b931c30634583e5db46bb8ef95433b13d588c249
+    The source tree includes no Strata binaries or model weights. Separate
+    terms apply to runtime dependencies, including CUDA, Microsoft Visual C++
+    and Python components. Retain their notices when building locally.
+
 Tauri — the application framework used by IdleToken's client.
     Copyright (c) 2017 - Present Tauri Apps Contributors
     Apache License 2.0 OR MIT License — full texts in the upstream
@@ -70,6 +79,12 @@ vendor/puff/ — puff, the small reference DEFLATE decompressor from zlib.
 Model weights are NOT distributed with this software. IdleToken downloads
 GGUF files published by their respective authors; those files carry their
 own licenses (DeepSeek-V4-Flash-0731 is MIT, per its model card).
+
+The optional Qwen3.8-Flash-Next weights and draft tensors are subject to
+the Qwen Community License. Review section 2 for commercial service use.
+    https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/de4b8e4d43b917e7706784d8bb445c9af86a3540/LICENSE
+Muse Glimmer 1.5 is published under Apache 2.0 with a separate usage policy.
+    https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md
 
 --------------------------------------------------------------------------
 Trademarks

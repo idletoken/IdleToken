@@ -6,7 +6,7 @@ import type { NodeSnapshot, ClusterState } from "./types";
 import { HW_OK, HW_NO_GPU, HW_CC_TOO_LOW, HW_DRIVER_TOO_OLD, HW_VRAM_TOO_SMALL, HW_GPU_UNSUPPORTED, HW_MACOS_SEALED } from "./types";
 import { getModel, getManifest, getVariant, estimateClusterCapacity, poolVram, poolRam, clusterCapacityVerdict, hybridRequirements, isMoeModel, moeRamExpertBudget, pickBestFittingModel, backendOfOs, plannerNodesSpec, plannerRefusalTelemetryComplete, resourceCardRamPools, type ModelSpec, type MoeLayoutBudget, type PlannerPlan, type ClusterCapacityVerdict } from "./models";
 import { plannerBackendForRoster } from "./plannerBackend";
-import { fetchWeights, onFetchProgress, defaultModelDir, cancelFetch, resolveDownload, mmprojLocalPath, targetLocalName, weightsState, verifyWeights, isWeightsCancelled, type DownloadTarget, resolveLocalModelAssets, prepareModelAssets, mtpDraftLocalPath, type LocalModelAsset } from "./weights";
+import { fetchWeights, onFetchProgress, defaultModelDir, cancelFetch, mmprojLocalPath, targetLocalName, verifyWeights, isWeightsCancelled, type DownloadTarget, resolveLocalModelAssets, prepareModelAssets, mtpDraftLocalPath, type LocalModelAsset } from "./weights";
 import { loadSettings, saveSettings, settingsWerePersisted, effectiveCaps, runtimeResourceBudget, effectiveCtx, engineTuning, overflowTuning, autoUiScale, contextTiersFor, type AppSettings, type ContextTier, type RuntimeResourceBudget, type Tier } from "./settings";
 import { getAuthProvider, type Session } from "./auth";
 import SettingsPanel from "./SettingsPanel";
@@ -22,7 +22,7 @@ import { inTauri, getMe } from "./platform";
 import { identityFrom, type UserIdentity } from "./Avatar";
 import { getPairingProvider, type PairingSnapshot, type ClusterApi, type PeerNode } from "./pairing";
 import { recordProblem } from "./problems";
-import { useClusterStats, servedModelOf, type ClusterStats } from "./clusterStats";
+import { useClusterStats, servedModelOf, isStrataQwen, LOCAL_ONLY_QWEN, type ClusterStats } from "./clusterStats";
 import { compactCount, ctxLabel, fmtGiB, fmtQuant, pct } from "./format";
 import { setAutostart, getAutostart, syncTray, syncWindowPrefs } from "./system";
 import { createAutostartController } from "./autostart";
@@ -106,6 +106,7 @@ const NAV: Array<{ id: View; icon: string }> = [
 ];
 
 function TopBar(props: {
+  nativeModel?: { modelId: string; quant: string };
   cluster: ClusterState;
   theme: Theme;
   session: Session | null;
@@ -150,8 +151,13 @@ function TopBar(props: {
               stay together in the top-right chrome instead of being mixed into a
               model or deployment decision. */}
           <div className="topbar__market-actions">
-            <ShareToggleButton serviceReady={props.cluster === "ready"} onNeedLogin={props.onSignIn} />
-            <OverflowToggleButton serviceReady={props.cluster === "ready"} onNeedLogin={props.onSignIn} />
+            {props.nativeModel?.modelId === LOCAL_ONLY_QWEN
+              ? <span className="cluster-hint">{t("model.flashLocal")}</span>
+              : <>
+                  <ShareToggleButton key={props.nativeModel?.modelId ?? "default"}
+                    nativeModel={props.nativeModel} serviceReady={props.cluster === "ready"} onNeedLogin={props.onSignIn} />
+                  <OverflowToggleButton serviceReady={props.cluster === "ready"} onNeedLogin={props.onSignIn} />
+                </>}
           </div>
           <button className={`pill pill--${props.cluster}`} onClick={props.onGoCluster} title={t("nav.cluster")}>
             <span className="pill__dot" />
@@ -323,6 +329,7 @@ function loadMoeLayout(modelId: string, quant: string, ggufPath: string,
 }
 
 function NodeCapacityCard(props: {
+  nativeQwen?: boolean;
   snap: NodeSnapshot;
   /** Settings-capped capacity used by the coordinator for this machine. */
   budget: RuntimeResourceBudget;
@@ -717,6 +724,12 @@ function NodeCapacityCard(props: {
       {/* Each physical pool owns its numbers and coverage bar; neither is
           added to the other. The hardware divider flows directly into this
           section — a separate "VRAM only" mode caption repeated the row. */}
+      {props.nativeQwen ? (
+        <div className="cluster-model">
+          <span className="cluster-model__label">{t("model.engine")}</span>
+          <span className="cluster-model__name">Strata Qwen · 8K · INT8 KV</span>
+        </div>
+      ) : (
       <div className="capacity">
         <div className="capacity__resources">
           <div className="capacity__resource">
@@ -795,6 +808,7 @@ function NodeCapacityCard(props: {
                 : t("spine.fits")}
         </p>
       </div>
+      )}
     </section>
   );
 }
@@ -970,6 +984,20 @@ function ActivityRow(props: { stats: ClusterStats | null }) {
 // ---- local / cluster deployment card ---------------------------------------
 // Empty state presents both deployment choices with planner-driven emphasis;
 // active state shows members, API address and the pairing management surface.
+interface NativeQwen { modelId: string; label: string; quant: string; path: string }
+
+function BackendReadback({ stats }: { stats: ClusterStats | null }) {
+  const { t } = useI18n();
+  const backend = stats?.inference_backend;
+  if (stats?.engine_state !== "ready" || (backend !== "strata-glimmer" && backend !== "strata-qwen" && backend !== "llama.cpp")) return null;
+  return (
+    <div className="cluster-model">
+      <span className="cluster-model__label">{t("model.engine")}</span>
+      <span className="cluster-model__name">{backend === "strata-qwen" ? "Strata Qwen" : backend === "strata-glimmer" ? "Strata Glimmer" : "llama.cpp"}</span>
+    </div>
+  );
+}
+
 function ClusterCard(props: {
   pair: PairingSnapshot | null;
   // A hardware/backend fact, not a capacity estimate. Unsupported compute
@@ -980,6 +1008,7 @@ function ClusterCard(props: {
    *  hidden or capacity-disabled. */
   preferLocal?: boolean;
   onServeStandalone?: () => void;
+  onServeQwen: (profile: NativeQwen) => Promise<boolean>;
   // Weight presence and download state belong to the selected model, above the
   // two deployment choices. Rendering this inside each choice made one transfer
   // look like two independent jobs.
@@ -995,6 +1024,8 @@ function ClusterCard(props: {
   settingQuant: string;
   ctxTokens: ContextTier;
   onCtxTokensChange: (ctx: ContextTier) => void;
+  strataEnabled: boolean;
+  onStrataEnabledChange: (on: boolean) => void;
   // Save a pick before any cluster is running.
   onSwitchModel: (modelId: string, quant: string) => void;
   engineStatus?: EngineStatus | null;
@@ -1003,6 +1034,17 @@ function ClusterCard(props: {
   const [copiedApi, setCopiedApi] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [pickOpen, setPickOpen] = useState(false);
+  const muse = getManifest(props.settingModelId).service_context === 8192;
+  const [qwenProfiles, setQwenProfiles] = useState<NativeQwen[]>([]);
+  const [nativeStarting, setNativeStarting] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void import("@tauri-apps/api/core")
+      .then(({invoke}) => invoke<NativeQwen[]>("strata_qwen_profiles"))
+      .then(items => { if (live && Array.isArray(items)) setQwenProfiles(items); })
+      .catch(() => {}); // Optional on Windows. Absent on web, Linux and older clients.
+    return () => { live = false; };
+  }, []);
   // Start/leave failures used to be unhandled rejections: the button did
   // nothing on screen. One operation strip keeps both actions honest.
   const [opErr, setOpErr] = useState<string | null>(null);
@@ -1044,7 +1086,7 @@ function ClusterCard(props: {
           ? t("startup.launching")
           : t("startup.loadingModel");
   const anyError = active && snap.peers.some((p) => p.stage === "error");
-  const canServe = props.canServeStandalone !== false;
+  const canServe = props.canServeStandalone !== false && !nativeStarting;
   // One readiness gate for both deployment paths. `path` matters as well as
   // `needs`: those states start as ""/false while the first disk probe is in
   // flight, and treating false as ready briefly enabled cluster creation on a
@@ -1100,6 +1142,22 @@ function ClusterCard(props: {
           ) : null}
         </div>
 
+        {muse ? (
+          <>
+            <div className="cluster-model cluster-model--ctx" role="radiogroup"
+                 aria-label={t("model.engine")}>
+              <span className="cluster-model__label">{t("model.engine")}</span>
+              {[false, true].map((enabled) => (
+                <label key={String(enabled)} className={`ctxtier${props.strataEnabled === enabled ? " is-on" : ""}`}>
+                  <input type="radio" name="inference-backend" checked={props.strataEnabled === enabled}
+                         onChange={() => props.onStrataEnabledChange(enabled)} />
+                  <span>{enabled ? t("model.autoEngine") : "llama.cpp"}</span>
+                </label>
+              ))}
+            </div>
+            <p className="cluster-hint">{t(props.strataEnabled ? "model.engineHint" : "model.singleNode")}</p>
+          </>
+        ) : null}
         {/* Context window (2026-09-02, docs/ctx-tiers-2026-09.md). Its own row
             under the model because it is the third thing that defines what will
             be served, and because it is the one with a cost the user cannot see
@@ -1114,7 +1172,8 @@ function ClusterCard(props: {
         <div className="cluster-model cluster-model--ctx" role="radiogroup"
              aria-label={t("model.contextWindow")}>
           <span className="cluster-model__label">{t("model.contextWindow")}</span>
-          {contextTiersFor(props.settingModelId).map((tier) => (
+          {muse ? <span className="cluster-model__name">8K · FP16 KV</span> :
+            contextTiersFor(props.settingModelId).map((tier) => (
             <label
               key={tier}
               className={`ctxtier${props.ctxTokens === tier ? " is-on" : ""}`}
@@ -1167,8 +1226,8 @@ function ClusterCard(props: {
                 same dialog's other tab was noise (removed 2026-08-15). */}
             <button
               className={props.preferLocal ? "btn-secondary" : "btn-primary"}
-              disabled={!canServe || !weightsReady}
-              title={!canServe
+              disabled={muse || !canServe || !weightsReady}
+              title={muse ? t("model.singleNode") : !canServe
                 ? t("pairing.createNeedsCompute")
                 : !weightsReady
                   ? t("pairing.needsModel")
@@ -1184,6 +1243,28 @@ function ClusterCard(props: {
               is visual priority only: both paths remain one click away and
               runtime admission remains the authority. */}
         </div>
+
+        {qwenProfiles.length > 0 && (
+          <div className="qwen-local">
+            <h3 className="deploy-opt__title">{t("model.nativeQwen")}</h3>
+            <p className="cluster-hint">{t("model.nativeQwenHint")}</p>
+            {qwenProfiles.map(profile => (
+              <div className="deploy-opt" key={profile.modelId}>
+                <div className="deploy-opt__text">
+                  <span className="cluster-model__name">{profile.label}</span>{" "}
+                  <span className="cluster-model__quant">{profile.quant}</span>
+                  {profile.modelId === LOCAL_ONLY_QWEN && <p className="cluster-hint">{t("model.flashLocal")}</p>}
+                </div>
+                <button className="btn-secondary" data-qwen-model={profile.modelId}
+                  disabled={!canServe} onClick={async () => {
+                    setNativeStarting(true);
+                    try { await props.onServeQwen(profile); }
+                    finally { setNativeStarting(false); }
+                  }}>{t("cluster.serveLocal")}</button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* The capability table (A-P1-3) was here until 2026-08-21 (Settings →
             Models already carries it), and the platform usage ranking
@@ -1284,6 +1365,7 @@ function ClusterCard(props: {
           detail={snap.peers.length > 1 ? t("startup.clusterDetail") : t("startup.localDetail")}
         />
       ) : null}
+      <BackendReadback stats={stats} />
       {/* Inference-engine health (v2, llamacpp mode): mirrored from the
           coordinator's /health via stats. Chat answers 503 until "ready", so a
           quiet panel over a 503ing API would be a lie; absent on the legacy
@@ -1583,6 +1665,7 @@ function LocalEngineCard(props: {
         </div>
       ) : null}
 
+      <BackendReadback stats={stats} />
       <p className="cluster-hint">{t("local.note")}</p>
 
       <div className="cluster-share">
@@ -1605,6 +1688,8 @@ function Dashboard(props: {
   tier: { id: number; ctx: number };
   ctxTokens: ContextTier;
   onCtxTokensChange: (ctx: ContextTier) => void;
+  strataEnabled: boolean;
+  onStrataEnabledChange: (on: boolean) => void;
   pair: PairingSnapshot | null;
   /** Local llama.cpp engine (open-GGUF serving) — replaces the cluster card
    *  while it runs; this machine IS the whole deployment. */
@@ -1614,6 +1699,7 @@ function Dashboard(props: {
   engStatus: EngineStatus | null;
   onStopLocal: () => void;
   onServeStandalone: () => void;
+  onServeQwen: (profile: NativeQwen) => Promise<boolean>;
   onCreateCluster: () => void;
   onNeedLogin: () => void;
   onManageCluster: () => void;
@@ -1683,6 +1769,7 @@ function Dashboard(props: {
             canServeStandalone={(s.hw_status ?? HW_OK) === HW_OK}
             preferLocal={preferLocal}
             onServeStandalone={props.onServeStandalone}
+            onServeQwen={props.onServeQwen}
             weights={props.weights}
             onCreate={props.onCreateCluster}
             onNeedLogin={props.onNeedLogin}
@@ -1693,6 +1780,8 @@ function Dashboard(props: {
             settingQuant={props.quant}
             ctxTokens={props.ctxTokens}
             onCtxTokensChange={props.onCtxTokensChange}
+            strataEnabled={props.strataEnabled}
+            onStrataEnabledChange={props.onStrataEnabledChange}
             onSwitchModel={props.onSwitchModel}
             engineStatus={props.engStatus}
           />
@@ -1705,6 +1794,7 @@ function Dashboard(props: {
             <span className="os">{s.os}</span>
           </div>
           <NodeCapacityCard
+            nativeQwen={!!props.pair?.peers.length && isStrataQwen(props.pair.modelId)}
             snap={s}
             budget={props.budget}
             model={props.model}
@@ -2257,14 +2347,15 @@ export default function App() {
    * instead of a lookalike copy — headless_pair's "create" is not equivalent,
    * it waits for a second peer before starting.
    */
-  const serveStandalone = useCallback(async (over?: { modelId: string; quant: string }): Promise<boolean> => {
+  const serveStandalone = useCallback(async (over?: { modelId: string; quant: string },
+                                              native?: NativeQwen): Promise<boolean> => {
     // Returns false when the hardware probe has not landed yet — there is no
     // hostname/GPU to register. A user cannot hit this (the button only exists
     // once the dashboard has a probe), but the UI-test channel fires on mount,
     // and a silent no-op there reads as "serving is broken".
     if (!snap) return false;
     try {
-      const path = await ensureWeights(over);
+      const path = native?.path ?? await ensureWeights(over);
       // Tuning comes from STORAGE, not from the `settings` React state: the
       // The top-right Request help button saves through saveSettings() without going through this
       // component's state, so the state can be minutes stale by the time the
@@ -2275,23 +2366,30 @@ export default function App() {
       // ensureWeights() above already downloaded AND hash-verified the tower
       // when this model has one, so this resolves to a path or to "" — it never
       // triggers a surprise transfer of its own.
-      const mm = await mmprojLocalPath(
+      const mm = native ? "" : await mmprojLocalPath(
         loadSettings().modelDir,
         getManifest(over?.modelId ?? settings.modelId),
       );
+      const stored = loadSettings();
+      const launch = native?.modelId === LOCAL_ONLY_QWEN
+        ? { ...stored, overflowEnabled: false, overflowKey: "" }
+        : stored;
       await getPairingProvider().create({
         hostname: snap.hostname,
         gpu: snap.gpu_name,
         modelPath: path,
         mmprojPath: mm,
-        mtpDraftPath: await mtpDraftLocalPath(loadSettings().modelDir,
+        mtpDraftPath: native ? "" : await mtpDraftLocalPath(loadSettings().modelDir,
           getManifest(over?.modelId ?? settings.modelId), over?.quant ?? settings.quant),
-        tuning: engineTuning(over ? { ...loadSettings(), ...over } : loadSettings(), caps),
+        tuning: native
+          ? { ...engineTuning(launch, caps), modelId: native.modelId, quant: native.quant,
+              ctxSize: 8192, strataEnabled: false, strataQwen: true }
+          : engineTuning(over ? { ...launch, ...over } : launch, caps),
       });
       // allowSolo: this IS the one-machine flow. Without it the engine's
       // 2-machine pairing floor rejects the start and the button dies after
       // downloading the weights.
-      await getPairingProvider().start(true, path, overflowTuning(loadSettings()));
+      await getPairingProvider().start(true, path, overflowTuning(native?.modelId === LOCAL_ONLY_QWEN ? launch : loadSettings()));
       return true;
     } catch (e) {
       // Cancelling the weights download cancels serving too — that is the same
@@ -2325,7 +2423,8 @@ export default function App() {
         // A model with a lower ceiling cannot honour the stored tier; snap the
         // selection down to the largest window this model really offers rather
         // than sending one the planner has no measurement for.
-        ctxTokens: contextTiersFor(modelId).includes(settings.ctxTokens)
+        // A fixed profile must not overwrite the previous model's chosen tier.
+        ctxTokens: getManifest(modelId).service_context || contextTiersFor(modelId).includes(settings.ctxTokens)
           ? settings.ctxTokens
           : contextTiersFor(modelId)[contextTiersFor(modelId).length - 1],
       });
@@ -2467,6 +2566,12 @@ export default function App() {
   // and the local-engine card (the coordinator serves requests serially — a
   // second poller would compete with generation for nothing).
   const localStats = useClusterStats(localApi, "engine", {});
+  // A prepared Qwen launch keeps the downloadable-model preference intact.
+  // Use the active roster identity even before the first stats poll.
+  const standaloneModel = pairSnap?.peers.length &&
+    (isStrataQwen(pairSnap.modelId) || pairSnap.modelId === "muse-glimmer-1.5-30b-gsq-rco")
+    ? pairSnap.modelId : undefined;
+  const activeQwen = isStrataQwen(standaloneModel) ? standaloneModel : undefined;
 
   const cluster: ClusterState =
     pairSnap === null || pairSnap.phase === "idle"
@@ -2589,6 +2694,7 @@ export default function App() {
       <div className="app">
         <TopBar
           cluster={cluster}
+          nativeModel={standaloneModel ? { modelId: standaloneModel, quant: pairSnap?.quant ?? "" } : undefined}
           theme={theme}
           session={session}
           view={view}
@@ -2613,9 +2719,9 @@ export default function App() {
               api={pairSnap?.api ?? localApi}
               source={pairSnap?.source ?? "engine"}
               apiToken={settings.apiToken}
-              modelId={settings.modelId}
-              modelLabel={model.label}
-              quant={settings.quant}
+              modelId={activeQwen || settings.modelId}
+              modelLabel={activeQwen || model.label}
+              quant={activeQwen ? (pairSnap?.quant || "") : settings.quant}
               maxTokens={settings.maxTokens}
               identity={identity}
               onGoCluster={() => setView("cluster")}
@@ -2660,6 +2766,8 @@ export default function App() {
                 tier={{ id: settings.tier || 2, ctx: effectiveCtx(settings) } as Tier}
                 ctxTokens={settings.ctxTokens}
                 onCtxTokensChange={(ctx) => updateSettings({ ...settings, ctxTokens: ctx })}
+                strataEnabled={settings.strataEnabled}
+                onStrataEnabledChange={(strataEnabled) => updateSettings({ ...settings, strataEnabled })}
                 pair={pairSnap}
                 localEngine={localEngine}
                 localApi={localApi}
@@ -2670,6 +2778,7 @@ export default function App() {
                 // optional {modelId,quant} override, and a bare handler would
                 // hand it the click event as that argument.
                 onServeStandalone={() => void serveStandalone()}
+                onServeQwen={profile => serveStandalone(undefined, profile)}
                 onCreateCluster={() => {
                   setPairingView("choose");
                   setShowPairing(true);

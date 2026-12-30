@@ -367,6 +367,10 @@ int idletoken_llama_is_ctx_tier(uint32_t ctx_size) {
 uint64_t idletoken_llama_compute_bytes(const idletoken_llm_model_size *model,
                                        uint32_t ctx_size, uint8_t backend) {
     if (!model) return 0;
+    if (ctx_size == 8192 && backend == IDLETOKEN_NODE_BACKEND_CUDA &&
+        model->local_compute_bytes_8k_cuda) {
+        return model->local_compute_bytes_8k_cuda;
+    }
     /* Three product tiers, three measurements (docs/ctx-tiers-2026-09.md).
      * Nothing is interpolated between them: the low tiers are dominated by an
      * n_ubatch floor and only the high end is linear in ctx, so a midpoint
@@ -1609,17 +1613,22 @@ int idletoken_plan_llamacpp_requirement_envelope_components(
     static const uint32_t tiers[] = { IDLETOKEN_CTX_TIER_128K,
                                       IDLETOKEN_CTX_TIER_256K,
                                       IDLETOKEN_CTX_TIER_1M };
-    if (!model || !nodes || !out ||
-        !idletoken_llama_is_ctx_tier(ctx_size)) return -1;
+    if (!model || !nodes || !out) return -1;
+    /* A measured single-window profile has no smaller tiers to include.
+     * Never infer an 8K cost from one of the general product tiers. */
+    const int measured_8k = ctx_size == 8192 && n == 1 && !force_cluster &&
+        nodes[0].backend == IDLETOKEN_NODE_BACKEND_CUDA && model->local_compute_bytes_8k_cuda;
+    if (!measured_8k && !idletoken_llama_is_ctx_tier(ctx_size)) return -1;
 
     idletoken_llama_requirement_envelope envelope = {
         .requirements_complete = 1,
     };
     int seen = 0;
     for (size_t i = 0; i < sizeof tiers / sizeof tiers[0]; ++i) {
-        if (tiers[i] > ctx_size) break;
+        if (measured_8k ? i > 0 : tiers[i] > ctx_size) break;
+        const uint32_t window = measured_8k ? ctx_size : tiers[i];
         idletoken_llama_plan probe;
-        if (plan_llamacpp_inner(model, nodes, n, coordinator, tiers[i],
+        if (plan_llamacpp_inner(model, nodes, n, coordinator, window,
                                 force_cluster, &probe, 0) != 0)
             return -1;
         if (!probe.requirements_complete)

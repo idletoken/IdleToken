@@ -657,6 +657,22 @@ pub fn start_engine(
     {
         let engine = app.state::<Engine>();
         let mut inner = engine.0.lock().unwrap();
+        if role == ROLE_PLATFORM_AGENT {
+            let coord = inner.slots.get("coordinator").filter(|s| matches!(
+                s.state,
+                EngineState::Starting | EngineState::Running | EngineState::Restarting
+            ));
+            check_agent_profile(coord.map(|s| s.args.as_slice()).unwrap_or_default(), &args)?;
+        } else if role == "coordinator" && flag_value(&args, "--strata-qwen").is_some() {
+            // A late resume from the previous service must not win the race
+            // between stopping its agent and creating this coordinator.
+            if let Some(agent) = inner.slots.get(ROLE_PLATFORM_AGENT).filter(|s| matches!(
+                s.state,
+                EngineState::Starting | EngineState::Running | EngineState::Restarting
+            )) {
+                check_agent_profile(&args, &agent.args)?;
+            }
+        }
         if let Some(s) = inner.slots.get(&role) {
             if matches!(
                 s.state,
@@ -758,7 +774,12 @@ pub fn stop_all(app: &AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn engine_start(app: AppHandle, role: String, args: Option<Vec<String>>) -> Result<(), String> {
-    start_engine(&app, role, args.unwrap_or_default(), Vec::new())
+    let args = args.unwrap_or_default();
+    if args.iter().any(|arg| matches!(arg.split('=').next(),
+        Some("--strata-qwen" | "--strata-bin" | "--strata-required"))) {
+        return Err("Select Strata through an installed profile".into());
+    }
+    start_engine(&app, role, args, Vec::new())
 }
 
 #[tauri::command]
@@ -1262,6 +1283,208 @@ mod engine_platform_url_tests {
             engine_platform_url(" https://example.test/base/ "),
             "https://example.test/base"
         );
+    }
+}
+
+// Prepared packages are multi-file native models, never ordinary GGUF downloads.
+// Only show the two known profiles. The coordinator authenticates the package,
+// then the worker verifies every pinned weight before claiming readiness.
+pub(crate) const MUSE_GLIMMER: &str = "muse-glimmer-1.5-30b-gsq-rco";
+pub(crate) const LOCAL_ONLY_QWEN: &str = "qwen3.8-flash-next";
+const QWEN: [(&str, &str, &str, &str); 2] = [
+    ("qwen4-35b-a3b", "Qwen4-35B-A3B", "Compact-v2", "Qwen4-35B-A3B-Compact-v2-dense.gguf"),
+    (LOCAL_ONLY_QWEN, "Qwen3.8-Flash-Next", "Q2_0", "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"),
+];
+
+#[tauri::command]
+pub fn strata_qwen_profiles() -> Vec<serde_json::Value> {
+    let mut profiles = Vec::new();
+    if !cfg!(target_os = "windows") { return profiles; }
+    let Ok(exe) = std::env::current_exe() else { return profiles };
+    let Some(dir) = exe.parent() else { return profiles };
+    let Some(parent) = dir.parent() else { return profiles };
+    let runtime = dir.join("strata-qwen");
+    if !runtime.join("python.exe").is_file() {
+        return profiles;
+    }
+    let Ok(bytes) = std::fs::read(runtime.join("models.json")) else { return profiles };
+    let Ok(models) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return profiles };
+    let root = parent.join("models");
+    for (id, label, quant, name) in QWEN {
+        let engine = if id == "qwen4-35b-a3b" { "engine-q4" } else { "engine" };
+        if !runtime.join(engine).join("strata.exe").is_file() { continue; }
+        let Some(model) = models.get(id) else { continue };
+        let Some(files) = model.get("files").and_then(|v| v.as_array()) else { continue };
+        if model["model"].as_str() != Some(id)
+            || model["root"].as_str() != root.to_str()
+            || !files.iter().any(|file| file["path"].as_str() == Some(name))
+        {
+            continue;
+        }
+        if !files.iter().all(|record| {
+            let Some(rel) = record["path"].as_str() else { return false };
+            if !std::path::Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return false;
+            }
+            root.join(rel).metadata().is_ok_and(|m| m.is_file() && Some(m.len()) == record["bytes"].as_u64())
+        }) { continue; }
+        if let Ok(path) = native_path_arg(&root.join(name), "Strata Qwen model") {
+            profiles.push(serde_json::json!({"modelId":id,"label":label,"quant":quant,"path":path}));
+        }
+    }
+    profiles
+}
+
+pub(crate) fn is_strata_qwen(id: &str) -> bool {
+    QWEN.iter().any(|p| p.0 == id)
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2).find(|p| p[0] == flag).map(|p| p[1].as_str())
+}
+
+fn check_agent_profile(coord: &[String], agent: &[String]) -> Result<(), String> {
+    let active = flag_value(coord, "--strata-qwen");
+    let requested = flag_value(agent, "--model");
+    if active == Some(LOCAL_ONLY_QWEN) || requested == Some(LOCAL_ONLY_QWEN) {
+        return Err("Flash-Next is local only".into());
+    }
+    if active.is_some() || requested.is_some_and(is_strata_qwen) {
+        if active != requested || !QWEN.iter().any(|&(id, _, quant, _)| {
+            active == Some(id) && flag_value(agent, "--quant") == Some(quant)
+        }) {
+            return Err("Provider registration does not match the active Strata model".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn matches_installed_qwen(
+    profiles: &[serde_json::Value],
+    id: &str,
+    quant: &str,
+    path: &str,
+) -> bool {
+    is_strata_qwen(id) && profiles.iter().any(|p| {
+        p["modelId"].as_str() == Some(id)
+            && p["quant"].as_str() == Some(quant)
+            && p["path"].as_str() == Some(path)
+    })
+}
+
+/// Called only after the explicit installed-profile action was checked by
+/// pairing_start. Never infer the model from a user-supplied GGUF basename.
+pub(crate) fn append_inference_backend(
+    args: &mut Vec<String>,
+    id: &str,
+    ctx: u32,
+    strata_enabled: bool,
+    strata_qwen: bool,
+) {
+    if !cfg!(target_os = "windows") || ctx != 8192 {
+        return;
+    }
+    if strata_qwen && is_strata_qwen(id) {
+        args.extend(["--strata-qwen".into(), id.into()]);
+        return;
+    }
+    if !strata_enabled || id != MUSE_GLIMMER {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("strata-glimmer").join("strata-glimmer.exe");
+            if candidate.is_file() {
+                if let Ok(path) = native_path_arg(&candidate, "Glimmer path") {
+                    append_glimmer_candidate(args, path);
+                }
+            }
+        }
+    }
+}
+
+fn append_glimmer_candidate(args: &mut Vec<String>, path: String) {
+    // The caller has already built the complete coordinator argument list.
+    if !args.iter().any(|s| s == "--shared")
+        || !args.iter().any(|s| s == "--api-unix")
+        || args.iter().any(|s| matches!(s.as_str(),
+            "--num-workers" | "--force-cluster" | "--mmproj-path" |
+            "--mtp-draft-path" | "--tokenizer-only" | "--strata-bin"))
+    {
+        return;
+    }
+    args.extend(["--strata-bin".into(), path]);
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::{append_glimmer_candidate, append_inference_backend, check_agent_profile, matches_installed_qwen, QWEN, LOCAL_ONLY_QWEN};
+
+    #[test]
+    fn provider_never_registers_flash_or_a_stale_qwen_identity() {
+        let flash = ["--strata-qwen".into(), LOCAL_ONLY_QWEN.into()];
+        let q4 = ["--strata-qwen".into(), "qwen4-35b-a3b".into()];
+        let mut agent = ["--model".into(), "qwen4-35b-a3b".into(), "--quant".into(), "Compact-v2".into()];
+        assert!(check_agent_profile(&flash, &agent).is_err());
+        assert!(check_agent_profile(&q4, &agent).is_ok());
+        assert!(check_agent_profile(&[], &agent).is_err());
+        agent[3] = "Q2_0".into();
+        assert!(check_agent_profile(&q4, &agent).is_err());
+        agent[1] = LOCAL_ONLY_QWEN.into();
+        assert!(check_agent_profile(&[], &agent).is_err());
+        agent[1] = "qwen3-8b".into();
+        assert!(check_agent_profile(&q4, &agent).is_err());
+        assert!(check_agent_profile(&[], &agent).is_ok());
+    }
+
+    #[test]
+    fn qwen_requires_an_explicit_installed_profile_and_exact_primary() {
+        for (id, _, quant, leaf) in QWEN {
+            let path = format!("installed/models/{leaf}");
+            let profiles = [serde_json::json!({"modelId":id, "quant":quant, "path":path})];
+            assert!(matches_installed_qwen(&profiles, id, quant, &path));
+            assert!(!matches_installed_qwen(&profiles, id, quant, &format!("other/{leaf}")));
+            assert!(!matches_installed_qwen(&profiles, id, "different", &path));
+            assert!(!matches_installed_qwen(&profiles, "wrong", quant, &path));
+            assert!(!matches_installed_qwen(&[], id, quant, &path));
+
+            let mut args = vec!["--llama-gguf".into(), path];
+            let before = args.clone();
+            append_inference_backend(&mut args, id, 8192, true, false);
+            append_inference_backend(&mut args, id, 4096, false, true);
+            assert_eq!(args, before);
+            if cfg!(target_os = "windows") {
+                append_inference_backend(&mut args, id, 8192, false, true);
+                assert_eq!(&args[before.len()..], ["--strata-qwen", id]);
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_keeps_the_platform_socket_caps_and_overflow_unchanged() {
+        let mut args = vec!["--shared", "--api-unix", "test.sock", "--max-vram-mb",
+                            "15500", "--overflow-url", "https://example.invalid"]
+            .into_iter().map(String::from).collect::<Vec<_>>();
+        let before = args.clone();
+        append_glimmer_candidate(&mut args, "test worker.exe".into());
+        assert_eq!(&args[..before.len()], before.as_slice());
+        assert_eq!(&args[before.len()..], ["--strata-bin", "test worker.exe"]);
+        assert!(!args.iter().any(|s| s == "--local-8k" || s == "--strata-required"));
+    }
+
+    #[test]
+    fn keep_other_deployments_on_the_original_engine() {
+        for flag in ["--force-cluster", "--num-workers", "--mmproj-path",
+                     "--mtp-draft-path", "--tokenizer-only", "--strata-bin"] {
+            let mut args = vec!["--shared".to_string(), "--api-unix".into(),
+                                "test.sock".into(), flag.into()];
+            let before = args.clone();
+            append_glimmer_candidate(&mut args, "test.exe".into());
+            assert_eq!(args, before);
+        }
+        let mut no_agent = vec!["--shared".to_string()];
+        append_glimmer_candidate(&mut no_agent, "test.exe".into());
+        assert_eq!(no_agent, ["--shared"]);
     }
 }
 

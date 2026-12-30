@@ -406,6 +406,9 @@ typedef struct {
      * models/<id>.json and the C registry from the HF API at a pinned revision
      * (results/multimodal-model-survey-20260914.md). */
     uint64_t mmproj_bytes;
+
+    /* Exact private 8K dry run, never a substitute for a product measurement. */
+    uint64_t local_compute_bytes_8k_cuda;
 } idletoken_llm_model_size;
 
 /* Minimum persistent-cache width preferred by Hybrid admission. One active

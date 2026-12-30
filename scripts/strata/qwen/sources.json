@@ -1,0 +1,57 @@
+{
+  "q4/tokenizer/tokenizer.json": [
+    "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/tokenizer.json",
+    13305274,
+    "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+  ],
+  "q4/tokenizer/tokenizer_config.json": [
+    "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/tokenizer_config.json",
+    8645,
+    "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+  ],
+  "q4/tokenizer/chat_template.jinja": [
+    "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/chat_template.jinja",
+    11897,
+    "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+  ],
+  "q4/tokenizer/generation_config.json": [
+    "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/generation_config.json",
+    201,
+    "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+  ],
+  "q4/Qwen4-35B-A3B-Compact.strata": [
+    "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-Compact.strata",
+    11489329152,
+    "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"
+  ],
+  "q4/Qwen4-35B-A3B-PLE-Q4.gguf": [
+    "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q4.gguf",
+    11520226288,
+    "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"
+  ],
+  "q4/Qwen4-35B-A3B-MTP.strata": [
+    "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata",
+    375226368,
+    "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"
+  ],
+  "q38/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf": [
+    "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf",
+    37623740192,
+    "69820c02ec7d0b45ef2ebb19d6620299db749fe2aded7f39f93c6b88b199b720"
+  ],
+  "q38/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf": [
+    "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf",
+    28800138432,
+    "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113"
+  ],
+  "engine.tar.gz": [
+    "https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-engine-0.1.93-windows-x86_64-cuda-cuda13.tar.gz",
+    548309151,
+    "70609adf8dbb81448cfdeb48ff57824f46d87023a262f27f010dd0a6c7e16318"
+  ],
+  "q4-engine.tar.gz": [
+    "https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-q4-lite-0.1.93-windows-x86_64-cuda-cuda13.tar.gz",
+    561878176,
+    "ddba8fc45a69f729cded64a2bd294f02a5b732833a04ef94d9f55637f43c055b"
+  ]
+}

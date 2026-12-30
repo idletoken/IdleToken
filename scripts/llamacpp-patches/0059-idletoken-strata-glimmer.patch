@@ -1,0 +1,864 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1996,6 +1996,26 @@
+         }
+     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_RETRIEVAL, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_DEBUG}));
+     add_opt(common_arg(
++        {"--idletoken-strata"}, "PATH",
++        "prefer a local Strata Glimmer executable (absolute path, Windows, single-slot FP16 KV)",
++        [](common_params & p, const std::string & path) { p.idletoken_strata_bin = path; }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--idletoken-strata-required"},
++        "fail if Strata cannot start, instead of loading llama.cpp",
++        [](common_params & p) { p.idletoken_strata_required = true; }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--idletoken-strata-private-cache"},
++        "permit native prefix reuse between consecutive private requests (requires strict Glimmer)",
++        [](common_params & p) { p.idletoken_strata_private_cache = true; }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--idletoken-strata-nvfp4"},
++        "use Glimmer automatic prefill instead of the MXFP8 preference",
++        [](common_params & p) { p.idletoken_strata_nvfp4 = true; }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
+         {"--idletoken-managed"},
+         "require an explicit managed launch without implicit config files or argument environment variables",
+         [](common_params &) {}
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -571,6 +571,11 @@
+     bool no_op_offload     = false; // globally disable offload host tensor operations to device
+     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
+     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
++    std::string idletoken_strata_bin;      // explicit path; empty keeps llama.cpp
++    bool idletoken_strata_required = false; // refuse startup fallback during validation
++    bool idletoken_strata_nvfp4 = false;    // allow Glimmer's faster automatic path
++    bool idletoken_strata_private_cache = false; // explicit single-user opt-in
++    bool idletoken_strata_active = false;   // set only after checked handshake
+     bool vocab_only        = false; // load model metadata and vocabulary without weight tensors
+
+     bool single_turn       = false; // single turn chat conversation
+diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -13,6 +13,8 @@
+     server-queue.h
+     server-common.cpp
+     server-common.h
++    idletoken-strata.cpp
++    idletoken-strata.h
+     server-context.cpp
+     server-context.h
+     server-stream.cpp
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,4 +1,5 @@
+ #include "server-context.h"
++#include "idletoken-strata.h"
+ #include "ggml-timeline.h"
+ #include "server-chat.h"
+ #include "server-common.h"
+@@ -804,6 +805,8 @@
+ //
+
+ struct server_context_impl {
++    std::unique_ptr<idletoken_strata> strata;
++
+     friend struct server_context;
+
+ public:
+@@ -967,6 +970,34 @@
+
+         const bool is_resume = sleeping;
+
++        if (params.idletoken_strata_private_cache &&
++            (!params.idletoken_strata_required || !params.cache_prompt)) {
++            SRV_ERR("%s", "private cache requires strict Glimmer and prompt caching\n");
++            return false;
++        }
++        if (params.idletoken_strata_bin.empty() &&
++            (params.idletoken_strata_required || params.idletoken_strata_nvfp4)) {
++            SRV_ERR("%s", "missing --idletoken-strata PATH\n");
++            return false;
++        }
++        if (!params.idletoken_strata_bin.empty()) {
++            try {
++                strata.reset(new idletoken_strata);
++                strata->start(params);
++                params.idletoken_strata_active = true;
++                SRV_INF("idletoken backend=strata-glimmer prefill=%s cache=%s\n",
++                        params.idletoken_strata_nvfp4 ? "auto" : "mxfp8",
++                        params.idletoken_strata_private_cache ? "private" : "off");
++            } catch (const std::exception & e) {
++                strata.reset(); // release GPU memory before loading llama.cpp
++                if (params.idletoken_strata_required) {
++                    SRV_ERR("Strata required: %s\n", e.what());
++                    return false;
++                }
++                SRV_WRN("idletoken backend=llama.cpp fallback: %s\n", e.what());
++            }
++        }
++
+         params_base = params;
+         const auto output_limits = server_output_limits(params_base);
+         params_base.n_outputs_max = output_limits.total;
+@@ -1233,7 +1264,9 @@
+         // requested long window back to the trained one — the -c the operator
+         // asked for is granted at startup and then refused per request. With
+         // YaRN the usable window is trained * N; anything beyond still caps.
+-        int n_ctx_limit = n_ctx_train;
++        // A vocabulary-only llama_context does not load the training window.
++        // Glimmer already acknowledged the exact configured capacity in READY.
++        int n_ctx_limit = strata ? n_ctx : n_ctx_train;
+         if (params_base.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_YARN &&
+             params_base.rope_freq_scale > 0.0f && params_base.rope_freq_scale < 1.0f) {
+             n_ctx_limit = (int)((float) n_ctx_train / params_base.rope_freq_scale);
+@@ -1452,6 +1485,26 @@
+             bool enable_thinking = false;
+
+             try {
++                // Muse-Glimmer 1.5 uses Jinja "is sameas false", not supported
++                // by this pinned template interpreter. Apply the existing Muse
++                // preset's boolean test fix to embedded templates only. The
++                // same template must also work after a llama.cpp restart.
++                char arch[64] = {};
++                if (params_base.chat_template.empty() && params_base.use_jinja &&
++                    llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
++                    std::string(arch) == "muse-glimmer") {
++                    const char * raw = llama_model_chat_template(model_tgt, nullptr);
++                    std::string tmpl = raw ? raw : "";
++                    const std::string test = " sameas false";
++                    size_t count = 0;
++                    for (auto at = tmpl.find(test); at != std::string::npos; at = tmpl.find(test, at + 1)) {
++                        tmpl.replace(at, test.size(), " false");
++                        ++count;
++                    }
++                    if (count == 3 && tmpl.find(" sameas false") == std::string::npos) {
++                        params_base.chat_template = std::move(tmpl);
++                    }
++                }
+                 chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template);
+
+                 SRV_TRC("%s: chat template, example_format: '%s'\n", __func__,
+@@ -1766,8 +1819,34 @@
+
+         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
+
++        if (strata) {
++            const auto & s = task.params.sampling;
++            // The command protocol has no grammar or per-token logit hooks.
++            // Reject unsupported constraints rather than silently dropping them.
++            bool bias = false;
++            for (const auto & b : s.logit_bias) {
++                if (!(s.ignore_eos && llama_vocab_is_eog(vocab, b.token) && b.bias == -INFINITY)) bias = true;
++            }
++            if (task.type != SERVER_TASK_TYPE_COMPLETION || task.tokens.empty() ||
++                task.params.n_predict == 0 || !task.params.lora.empty() ||
++                !s.grammar.empty() || s.n_probs || bias || s.reasoning_control ||
++                s.reasoning_budget_tokens >= 0 || s.mirostat || s.dry_multiplier ||
++                s.xtc_probability || s.dynatemp_range || s.typ_p != 1 ||
++                s.adaptive_target >= 0 || s.top_n_sigma >= 0 || s.penalty_repeat <= 0) {
++                send_error(task, "unsupported Glimmer request or constraint; use llama.cpp",
++                           ERROR_TYPE_INVALID_REQUEST);
++                return false;
++            }
++            if (task.n_tokens() >= slot.n_ctx) {
++                send_error(task.id, "prompt exceeds Glimmer context", ERROR_TYPE_EXCEED_CONTEXT_SIZE,
++                           task.n_tokens(), slot.n_ctx);
++                return false;
++            }
++            task.params.cache_prompt = task.params.cache_prompt && params_base.idletoken_strata_private_cache;
++        }
++
+         // initialize samplers
+-        if (task.need_sampling()) {
++        if (task.need_sampling() && !strata) {
+             try {
+                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+             } catch (std::exception & e) {
+@@ -1948,7 +2027,7 @@
+             }
+         }
+
+-        if (llama_vocab_is_eog(vocab, result.tok)) {
++        if (llama_vocab_is_eog(vocab, result.tok) && !(strata && slot.task->params.sampling.ignore_eos)) {
+             slot.stop           = STOP_TYPE_EOS;
+             slot.has_next_token = false;
+
+@@ -2053,12 +2132,14 @@
+             res->is_progress        = true;
+             res->progress.total     = slot.task->n_tokens();
+             res->progress.cache     = slot.stats.n_prompt_cached;
+-            res->progress.processed = slot.prompt.tokens.size();
++            res->progress.processed = strata
++                ? slot.stats.n_prompt_cached + slot.stats.n_prompt_processed
++                : slot.prompt.tokens.size();
+             res->progress.time_ms   = slot.stats.t_elapsed_us() / 1000;
+         }
+         if (is_begin) {
+             res->is_begin = true;
+-        } else {
++        } else if (!strata || !is_progress) {
+             res->content = tkn.text_to_send;
+             res->tokens  = { tkn.tok };
+         }
+@@ -2440,6 +2521,10 @@
+                     // release slot linked with the task id
+                     for (auto & slot : slots) {
+                         if (slot.task && slot.task->id == task.id_target) {
++                            if (strata) {
++                                try { strata->cancel(); }
++                                catch (const std::exception & e) { strata_failure(e); }
++                            }
+                             slot.release();
+                             break;
+                         }
+@@ -2763,6 +2848,70 @@
+     };
+ #endif
+
++    // The current request may already have emitted tokens. Never replay it
++    // under another engine. Exit with a distinct code for the supervisor.
++    [[noreturn]] void strata_failure(const std::exception & e) {
++        SRV_ERR("Glimmer transport failed: %s; terminating sidecar without replay\n", e.what());
++        strata.reset();
++        std::fflush(stderr);
++        std::_Exit(78);
++    }
++
++    // One protocol event per queue iteration keeps cancellation, admission
++    // and the server's existing UTF-8/stop/stream accounting paths intact.
++    void update_strata(server_slot & slot) {
++        if (slot.state == SLOT_STATE_STARTED) {
++            slot.stats.update_prompt_start();
++            slot.state = SLOT_STATE_PROCESSING_PROMPT;
++            const int room = slot.n_ctx - slot.task->n_tokens();
++            slot.n_predict_max = slot.n_predict_max < 0 ? room : std::min(room, slot.n_predict_max);
++            slot.stats.n_prompt_processed = slot.stats.n_prompt_cached = 0;
++            if (slot.task->params.stream) {
++                bool progress = slot.task->params.return_progress;
++                send_partial_response(slot, {}, progress, !progress);
++            }
++            strata->begin(slot.task->tokens.get_text_tokens(), slot.n_predict_max,
++                          slot.task->params.sampling, slot.task->params.cache_prompt);
++        }
++        auto ev = strata->next();
++        if (ev.type == idletoken_strata::event::wait) return;
++        if (ev.type == idletoken_strata::event::progress) {
++            slot.stats.n_prompt_cached = ev.cached;
++            slot.stats.n_prompt_processed = ev.processed - ev.cached;
++            if (!strata->stopping() && slot.task->params.stream && slot.task->params.return_progress) {
++                send_partial_response(slot, {}, true);
++            }
++            return;
++        }
++        if (ev.type == idletoken_strata::event::done) {
++            if (!slot.stats.n_gen) throw std::runtime_error("empty Glimmer response");
++            if (slot.stop == STOP_TYPE_NONE) {
++                slot.stop = ev.reason == "stop" ? STOP_TYPE_EOS : STOP_TYPE_LIMIT;
++            }
++            SLT_INF(slot, "Glimmer prompt_ms=%.1f decode_ms=%.1f cache=%d\n",
++                    ev.prefill_ms, ev.decode_ms, ev.cached);
++            send_final_response(slot);
++            slot.release();
++            return;
++        }
++        if (strata->stopping()) return; // drain any token racing our STOP
++        if (slot.stats.n_gen++ == 0) {
++            slot.state = SLOT_STATE_GENERATING;
++            slot.stats.n_prompt_cached = ev.cached;
++            slot.stats.n_prompt_processed = slot.task->n_tokens() - ev.cached;
++            slot.stats.update_prompt_last();
++            metrics.add_prompt(slot.stats.n_prompt_processed, slot.stats.t_prompt_last - slot.stats.t_start);
++        }
++        slot.stats.update_gen_last();
++        const auto & preserved = slot.task->params.sampling.preserved_tokens;
++        completion_token_output result;
++        result.tok = ev.id;
++        result.text_to_send = common_token_to_piece(slot.ctx_tgt, ev.id,
++            params_base.special || preserved.find(ev.id) != preserved.end());
++        result.prob = 1.0f;
++        if (!process_token(result, slot)) strata->stop();
++    }
++
+     void update_slots() {
+         ggml_timeline::scope trace("server.cycle");
+ #ifdef DEBUG_TIMINGS
+@@ -2803,6 +2952,12 @@
+                 task.id = queue_tasks.get_new_id();
+                 queue_tasks.post(std::move(task));
+             }
++        }
++
++        if (strata) {
++            try { update_strata(slots.front()); }
++            catch (const std::exception & e) { strata_failure(e); }
++            return;
+         }
+
+         try {
+@@ -4533,6 +4688,36 @@
+     init_routes();
+ }
+
++// Inspect the original request before a template or protocol adapter can consume
++// a response schema without producing a sampler grammar. Never report a regular
++// generation as a successfully constrained response.
++static bool idletoken_strata_reject_format(const common_params & params, const json & body,
++                                          server_res_generator & res) {
++    if (!params.idletoken_strata_active) return false;
++    const auto specified = [](const json & obj, const char * key) {
++        return obj.contains(key) && !obj.at(key).is_null();
++    };
++    const auto nontext = [&](const json & obj, const char * key) {
++        if (!specified(obj, key)) return false;
++        const json & fmt = obj.at(key);
++        return !fmt.is_object() || !fmt.contains("type") || fmt.at("type") != "text";
++    };
++    const bool forced = specified(body, "tool_choice") && body.at("tool_choice") != "auto" &&
++                        body.at("tool_choice") != "none" &&
++                        !(body.at("tool_choice").is_object() &&
++                          (json_value(body.at("tool_choice"), "type", std::string()) == "auto" ||
++                           json_value(body.at("tool_choice"), "type", std::string()) == "none"));
++    if (specified(body, "json_schema") || nontext(body, "response_format") ||
++        (specified(body, "grammar") && body.at("grammar") != "") || forced ||
++        (body.contains("text") && nontext(body.at("text"), "format")) ||
++        (body.contains("output_config") && nontext(body.at("output_config"), "format"))) {
++        res.error(format_error_response("Glimmer cannot enforce this output constraint. Use llama.cpp.",
++                                        ERROR_TYPE_INVALID_REQUEST));
++        return true;
++    }
++    return false;
++}
++
+ void server_routes::init_routes() {
+     // IMPORTANT: all lambda functions must start with create_response()
+     // this is to ensure that the server_res_generator can handle sleeping case correctly
+@@ -4546,6 +4731,9 @@
+         bool ctx_server; // do NOT delete this line
+         GGML_UNUSED(ctx_server);
+
++        if (params.idletoken_strata_active) {
++            res->headers["X-IdleToken-Backend"] = "strata-glimmer";
++        }
+         res->ok({{"status", "ok"}});
+         return res;
+     };
+@@ -4688,6 +4876,10 @@
+             { "model_alias",                 meta->model_name },
+             { "model_ftype",                 meta->model_ftype },
+             { "model_path",                  meta->model_path },
++            { "idletoken_backend",           params.idletoken_strata_active ? "strata-glimmer" : "llama.cpp" },
++            { "idletoken_strata_private_cache", params.idletoken_strata_active && params.idletoken_strata_private_cache },
++            { "idletoken_strata_prefill",    !params.idletoken_strata_active ? "off" :
++                                             params.idletoken_strata_nvfp4 ? "auto" : "mxfp8" },
+             { "modalities",                  json {
+                 {"vision", meta->has_inp_image},
+                 {"video",  meta->has_inp_video},
+@@ -4810,6 +5002,7 @@
+         auto res = create_response();
+         std::vector<raw_buffer> files; // dummy
+         const json body = json::parse(req.body);
++        if (idletoken_strata_reject_format(params, body, *res)) return res;
+         return handle_completions_impl(
+             req,
+             SERVER_TASK_TYPE_COMPLETION,
+@@ -4822,6 +5015,7 @@
+         auto res = create_response();
+         std::vector<raw_buffer> files; // dummy
+         const json body = json::parse(req.body);
++        if (idletoken_strata_reject_format(params, body, *res)) return res;
+         return handle_completions_impl(
+             req,
+             SERVER_TASK_TYPE_COMPLETION,
+@@ -4834,6 +5028,7 @@
+         auto res = create_response();
+         std::vector<raw_buffer> files;
+         json body = json::parse(req.body);
++        if (idletoken_strata_reject_format(params, body, *res)) return res;
+         json body_parsed = oaicompat_chat_params_parse(
+             body,
+             meta->chat_params,
+@@ -4890,7 +5085,9 @@
+     this->post_responses_oai = [this](const server_http_req & req) {
+         auto res = create_response();
+         std::vector<raw_buffer> files;
+-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
++        const json request = json::parse(req.body);
++        if (idletoken_strata_reject_format(params, request, *res)) return res;
++        json body = server_chat_convert_responses_to_chatcmpl(request);
+         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
+         SRV_DBG("converted request: %s\n", body.dump().c_str());
+         json body_parsed = oaicompat_chat_params_parse(
+@@ -4940,7 +5137,9 @@
+     this->post_anthropic_messages = [this](const server_http_req & req) {
+         auto res = create_response();
+         std::vector<raw_buffer> files;
+-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
++        const json request = json::parse(req.body);
++        if (idletoken_strata_reject_format(params, request, *res)) return res;
++        json body = server_chat_convert_anthropic_to_oai(request);
+         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
+         SRV_DBG("converted request: %s\n", body.dump().c_str());
+         json body_parsed = oaicompat_chat_params_parse(
+diff --git a/tools/server/idletoken-strata.h b/tools/server/idletoken-strata.h
+new file mode 100644
+--- /dev/null
++++ b/tools/server/idletoken-strata.h
+@@ -0,0 +1,49 @@
++#pragma once
++
++#include "common.h"
++
++#include <memory>
++#include <string>
++
++// Windows native Glimmer transport. The server loop is its sole caller.
++// The pipe receives token IDs only. No auxiliary port or prompt files.
++class idletoken_strata {
++public:
++    struct event {
++        enum kind { wait, progress, token, done } type = wait;
++        int processed = 0; // includes cached tokens, as in the progress wire format
++        int cached = 0;
++        int id = -1;
++        std::string reason;
++        double prefill_ms = 0;
++        double decode_ms = 0;
++    };
++
++    idletoken_strata();
++    ~idletoken_strata();
++    idletoken_strata(const idletoken_strata &) = delete;
++    idletoken_strata & operator=(const idletoken_strata &) = delete;
++
++    // Launch and verify first. Only change the llama model to vocabulary-only
++    // after READY. Exceptions leave the original launch parameters intact.
++    void start(common_params & params);
++    void begin(const llama_tokens & ids, int budget, const common_params_sampling & sampling, bool cache);
++    event next();
++    void stop();
++    void cancel();
++    bool active() const { return input_count != 0; }
++    bool stopping() const { return stop_requested; }
++
++private:
++    struct transport;
++    std::unique_ptr<transport> io;
++    int remaining = 0;
++    int input_count = 0;
++    int produced = 0;
++    bool stop_requested = false;
++    bool reuse_allowed = false;
++    bool last_reusable = false;
++    bool keep_this = false;
++    int resumed = 0;
++    int progress_count = 0;
++};
+diff --git a/tools/server/idletoken-strata.cpp b/tools/server/idletoken-strata.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/server/idletoken-strata.cpp
+@@ -0,0 +1,396 @@
++#include "idletoken-strata.h"
++
++#include "gguf.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cmath>
++#include <condition_variable>
++#include <deque>
++#include <filesystem>
++#include <iomanip>
++#include <locale>
++#include <mutex>
++#include <random>
++#include <sstream>
++#include <stdexcept>
++#include <thread>
++#include <vector>
++
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++namespace {
++using namespace std::chrono;
++using clock_type = steady_clock;
++
++#ifdef _WIN32
++struct handle {
++    HANDLE value = nullptr;
++    handle() = default;
++    handle(const handle &) = delete;
++    handle & operator=(const handle &) = delete;
++    ~handle() { close(); }
++    void close() {
++        if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
++        value = nullptr;
++    }
++};
++
++void check_win(BOOL ok, const char * stage) {
++    if (!ok) {
++        auto error = GetLastError();
++        throw std::runtime_error(std::string(stage) + " (Windows error " + std::to_string(error) + ")");
++    }
++}
++
++struct attributes {
++    std::vector<unsigned char> buffer;
++    LPPROC_THREAD_ATTRIBUTE_LIST list;
++    attributes() {
++        SIZE_T bytes = 0;
++        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
++        buffer.resize(bytes);
++        list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
++        check_win(InitializeProcThreadAttributeList(list, 1, 0, &bytes), "attribute list");
++    }
++    ~attributes() { DeleteProcThreadAttributeList(list); }
++};
++
++// No inherited credentials, RPC keys, proxy settings or ambient GLIMMER_*
++// switches. Use the package's own libraries and the system driver.
++std::vector<wchar_t> child_environment(bool nvfp4) {
++    std::vector<wchar_t> block;
++    auto put = [&](const std::wstring & s) {
++        block.insert(block.end(), s.begin(), s.end());
++        block.push_back(0);
++    };
++    if (!nvfp4) put(L"GLIMMER_PREFILL_MXFP8=1");
++    wchar_t sys[MAX_PATH] = {};
++    auto len = GetSystemDirectoryW(sys, MAX_PATH);
++    if (!len || len >= MAX_PATH) throw std::runtime_error("system directory");
++    put(std::wstring(L"PATH=") + sys);
++    for (const auto name : { L"SystemRoot", L"TEMP", L"TMP", L"USERPROFILE", L"windir" }) {
++        auto size = GetEnvironmentVariableW(name, nullptr, 0);
++        if (!size) continue;
++        std::vector<wchar_t> buf(size);
++        if (GetEnvironmentVariableW(name, buf.data(), size) == size - 1) {
++            put(std::wstring(name) + L"=" + buf.data());
++        }
++    }
++    block.push_back(0);
++    return block;
++}
++#endif
++
++bool muse_model(const std::string & path) {
++    std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(
++        gguf_init_from_file(path.c_str(), { true, nullptr }), gguf_free);
++    if (!meta) return false;
++    const auto key = gguf_find_key(meta.get(), "general.architecture");
++    return key >= 0 && gguf_get_kv_type(meta.get(), key) == GGUF_TYPE_STRING &&
++        std::string(gguf_get_val_str(meta.get(), key)) == "muse-glimmer";
++}
++
++bool field(const std::string & line, const std::string & value) {
++    return (" " + line + " ").find(" " + value + " ") != std::string::npos;
++}
++} // namespace
++
++struct idletoken_strata::transport {
++#ifdef _WIN32
++    handle child, job, input, output;
++    std::thread reader;
++    std::mutex lock;
++    std::condition_variable changed;
++    std::deque<std::string> lines;
++    bool eof = false;
++    bool serving = false;
++    clock_type::time_point deadline;
++
++    void read_lines() {
++        std::string current;
++        char bytes[4096];
++        DWORD n;
++        while (ReadFile(output.value, bytes, sizeof bytes, &n, nullptr) && n > 0) {
++            for (DWORD i = 0; i < n; ++i) {
++                if (bytes[i] == '\r') continue;
++                if (current.size() >= 4096) return;
++                if (bytes[i] != '\n') {
++                    current.push_back(bytes[i]);
++                    continue;
++                }
++                {
++                    std::lock_guard<std::mutex> g(lock);
++                    if (lines.size() >= 8192) return;
++                    lines.push_back(std::move(current));
++                    current.clear();
++                }
++                changed.notify_one();
++            }
++        }
++    }
++
++    void spawn(const common_params & p) {
++        const auto exe = std::filesystem::u8path(p.idletoken_strata_bin);
++        const auto model = std::filesystem::absolute(std::filesystem::u8path(p.model.path));
++        if (!exe.is_absolute() || !std::filesystem::is_regular_file(exe) ||
++            exe.wstring().find(L'"') != std::wstring::npos || model.wstring().find(L'"') != std::wstring::npos) {
++            throw std::runtime_error("need an absolute path to strata-glimmer.exe");
++        }
++        std::wstring command = L"\"" + exe.wstring() + L"\" --serve --model \"" + model.wstring() +
++            L"\" --gpus 1 --ctx " + std::to_wstring(p.n_ctx) +
++            L" --kv fp16 --kv-swa fp16 --parallel 1 --suffix 0 --cpu-ffn 0 --prefill-chunk 1024";
++
++        SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
++        handle read_in, write_out, error;
++        // Bounded by the context check in start(). One outstanding GEN,
++        // reserve room for its decimal IDs plus STOP and QUIT.
++        check_win(CreatePipe(&read_in.value, &input.value, &sa, DWORD(p.n_ctx * 8 + 4096)), "stdin pipe");
++        check_win(CreatePipe(&output.value, &write_out.value, &sa, 0), "stdout pipe");
++        check_win(SetHandleInformation(input.value, HANDLE_FLAG_INHERIT, 0), "stdin protection");
++        check_win(SetHandleInformation(output.value, HANDLE_FLAG_INHERIT, 0), "stdout protection");
++        HANDLE self = GetCurrentProcess();
++        if (!DuplicateHandle(self, GetStdHandle(STD_ERROR_HANDLE), self, &error.value,
++                             0, TRUE, DUPLICATE_SAME_ACCESS)) {
++            error.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ,
++                                      &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++            check_win(error.value != INVALID_HANDLE_VALUE, "stderr");
++        }
++        HANDLE allowed[] = { read_in.value, write_out.value, error.value };
++        attributes attrs;
++        check_win(UpdateProcThreadAttribute(attrs.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++                  allowed, sizeof allowed, nullptr, nullptr), "handle allowlist");
++        STARTUPINFOEXW si = {};
++        si.StartupInfo.cb = sizeof(si);
++        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++        si.StartupInfo.hStdInput = allowed[0];
++        si.StartupInfo.hStdOutput = allowed[1];
++        si.StartupInfo.hStdError = allowed[2];
++        si.lpAttributeList = attrs.list;
++
++        job.value = CreateJobObjectW(nullptr, nullptr);
++        check_win(job.value != nullptr, "job creation");
++        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
++        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++        check_win(SetInformationJobObject(job.value, JobObjectExtendedLimitInformation,
++                                         &limits, sizeof limits), "job ownership");
++        auto env = child_environment(p.idletoken_strata_nvfp4);
++        PROCESS_INFORMATION proc = {};
++        check_win(CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
++                  CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
++                  env.data(), exe.parent_path().c_str(), &si.StartupInfo, &proc), "Glimmer launch");
++        child.value = proc.hProcess;
++        handle main_thread;
++        main_thread.value = proc.hThread;
++        check_win(AssignProcessToJobObject(job.value, child.value), "Glimmer job");
++        check_win(ResumeThread(main_thread.value) != DWORD(-1), "Glimmer resume");
++        reader = std::thread([this] {
++            read_lines();
++            {
++                std::lock_guard<std::mutex> g(lock);
++                eof = true;
++                // A dead GPU worker must not leave an idle, vocabulary-only
++                // HTTP server advertising readiness between requests.
++                if (serving) {
++                    std::fputs("idletoken: Glimmer pipe lost; no replay\n", stderr);
++                    std::fflush(stderr);
++                    std::_Exit(78);
++                }
++            }
++            changed.notify_one();
++        });
++    }
++
++    void write(const std::string & msg) {
++        DWORD sent = 0;
++        check_win(WriteFile(input.value, msg.data(), DWORD(msg.size()), &sent, nullptr), "Glimmer write");
++        if (sent != msg.size()) throw std::runtime_error("short Glimmer write");
++    }
++
++    bool take(std::string & out, int ms) {
++        std::unique_lock<std::mutex> g(lock);
++        if (!changed.wait_for(g, milliseconds(ms), [&] { return eof || !lines.empty(); })) {
++            if (clock_type::now() >= deadline) throw std::runtime_error("Glimmer timeout");
++            return false;
++        }
++        if (lines.empty()) throw std::runtime_error("Glimmer exited or exceeded protocol bounds");
++        out = std::move(lines.front());
++        lines.pop_front();
++        return true;
++    }
++
++    void arm() {
++        std::lock_guard<std::mutex> g(lock);
++        if (eof) throw std::runtime_error("Glimmer exited during startup");
++        serving = true;
++    }
++
++    ~transport() {
++        {
++            std::lock_guard<std::mutex> g(lock);
++            serving = false;
++        }
++        input.close();
++        if (child.value && WaitForSingleObject(child.value, 500) != WAIT_OBJECT_0) {
++            TerminateProcess(child.value, 1);
++            WaitForSingleObject(child.value, 5000);
++        }
++        job.close();
++        if (reader.joinable()) reader.join();
++    }
++#else
++    clock_type::time_point deadline;
++    void spawn(const common_params &) { throw std::runtime_error("Glimmer bridge requires Windows"); }
++    bool take(std::string &, int) { return false; }
++    void arm() {}
++    void write(const std::string &) {}
++#endif
++};
++
++idletoken_strata::idletoken_strata() : io(new transport) {}
++idletoken_strata::~idletoken_strata() = default;
++
++void idletoken_strata::start(common_params & p) {
++    if (p.vocab_only || p.embedding || p.n_parallel != 1 || p.n_ctx < 512 || p.n_ctx > 1048576 ||
++        p.n_ctx % 256 || !p.mmproj.path.empty() || !p.lora_adapters.empty() ||
++        !p.devices.empty() || !p.slot_save_path.empty() || p.sleep_idle_seconds > 0 ||
++        p.speculative.has_dft() || p.cache_type_k != GGML_TYPE_F16 || p.cache_type_v != GGML_TYPE_F16) {
++        throw std::runtime_error("requires single-slot, local text, fixed context and FP16 KV");
++    }
++    if (!muse_model(p.model.path)) throw std::runtime_error("expected Muse Glimmer GGUF");
++    io->spawn(p);
++    io->deadline = clock_type::now() + seconds(120);
++    bool info = false, ready = false;
++    for (int i = 0; i < 32 && !ready; ++i) {
++        std::string line;
++        while (!io->take(line, 100)) {}
++        if (line.rfind("INFO ", 0) == 0) {
++            info = field(line, "arch=muse-glimmer") && field(line, "backend=cuda") &&
++                   field(line, "gpus=1") && field(line, "vocab=202048") &&
++                   field(line, "kv_global=fp16") && field(line, "kv_swa=fp16") &&
++                   field(line, "batch_slots=1");
++        } else if (line == "READY " + std::to_string(p.n_ctx) + " stop") {
++            ready = info;
++            break;
++        } else {
++            throw std::runtime_error("Glimmer failed initialization");
++        }
++    }
++    if (!ready) throw std::runtime_error("Glimmer handshake mismatch");
++
++    io->arm();
++    p.vocab_only = true;
++    p.n_gpu_layers = 0;
++    p.fit_params = false;
++    p.warmup = false;
++    p.cache_ram_mib = 0;
++    p.cache_idle_slots = p.ctx_shift = false;
++    p.cache_prompt = p.idletoken_strata_private_cache;
++    p.n_ctx_checkpoints = 0;
++    p.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
++}
++
++void idletoken_strata::begin(const llama_tokens & ids, int budget, const common_params_sampling & s, bool cache) {
++    if (active() || ids.empty() || budget <= 0) throw std::logic_error("invalid GEN state");
++    // Glimmer can retain the last prefix even when reuse was off. Require
++    // both adjacent requests to opt in, and forget eligibility on cancel.
++    reuse_allowed = cache && last_reusable;
++    keep_this = cache;
++    last_reusable = false;
++    resumed = progress_count = 0;
++    std::ostringstream buf;
++    buf.imbue(std::locale::classic());
++    buf << std::setprecision(9) << "GEN " << budget << " temperature=" << std::max(0.f, s.temp)
++        << " seed=" << (s.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : s.seed)
++        << " cache_prompt=" << int(reuse_allowed) << " ignore_eos=" << int(s.ignore_eos);
++    if (s.temp > 0) buf << " top_k=" << s.top_k << " top_p=" << s.top_p << " min_p=" << s.min_p;
++    if (s.penalty_repeat != 1 || s.penalty_freq != 0 || s.penalty_present != 0) {
++        buf << " penalty_repeat=" << s.penalty_repeat << " penalty_freq=" << s.penalty_freq
++            << " penalty_present=" << s.penalty_present << " penalty_last_n=" << s.penalty_last_n;
++    }
++    char sep = ' ';
++    for (int id : ids) {
++        if (id < 0 || id >= 202048) throw std::logic_error("invalid Muse token ID");
++        buf << sep << id;
++        sep = ',';
++    }
++    buf << '\n';
++    io->write(buf.str());
++    remaining = budget;
++    input_count = int(ids.size());
++    produced = 0;
++    stop_requested = false;
++    io->deadline = clock_type::now() + seconds(120);
++}
++
++idletoken_strata::event idletoken_strata::next() {
++    std::string line;
++    if (!io->take(line, 10)) return {};
++    if (!stop_requested) io->deadline = clock_type::now() + seconds(120);
++    std::istringstream parser(line);
++    parser.imbue(std::locale::classic());
++    event result;
++    std::string key;
++    parser >> key;
++    if (key == "RESUME") {
++        if (!reuse_allowed || produced || resumed || !(parser >> resumed) ||
++            resumed <= 0 || resumed >= input_count) {
++            throw std::runtime_error("unexpected Glimmer prefix reuse");
++        }
++        return {};
++    }
++    result.cached = resumed;
++    if (key == "PP") {
++        int total = 0;
++        if (!(parser >> result.processed >> total) || total != input_count ||
++            result.processed < resumed || result.processed < progress_count ||
++            result.processed > total || produced) {
++            throw std::runtime_error("invalid Glimmer prompt progress");
++        }
++        progress_count = result.processed;
++        result.type = event::progress;
++    } else if (key == "T" && (parser >> result.id) && remaining > 0 && result.id >= 0 && result.id < 202048) {
++        result.type = event::token;
++        ++produced;
++        --remaining;
++    } else if (key == "DONE") {
++        int generated, prompt, accepted, offered, cached;
++        if (!(parser >> generated >> prompt >> result.prefill_ms >> result.decode_ms >> result.reason
++                     >> accepted >> offered >> cached) ||
++            generated != produced || prompt != input_count || cached != resumed ||
++            !std::isfinite(result.prefill_ms) || result.prefill_ms < 0 ||
++            !std::isfinite(result.decode_ms) || result.decode_ms < 0 ||
++            !(result.reason == "stop" || (result.reason == "length" && !remaining) ||
++              (result.reason == "cancel" && stop_requested))) {
++            throw std::runtime_error("inconsistent Glimmer completion");
++        }
++        last_reusable = keep_this && result.reason != "cancel";
++        input_count = remaining = 0;
++        result.type = event::done;
++    } else {
++        // Never put raw child output or prompts in the error.
++        throw std::runtime_error("invalid Glimmer response");
++    }
++    return result;
++}
++
++void idletoken_strata::stop() {
++    if (!stop_requested && active()) {
++        if (remaining > 0) io->write("STOP\n");
++        stop_requested = true;
++        io->deadline = clock_type::now() + seconds(10);
++    }
++}
++
++void idletoken_strata::cancel() {
++    stop();
++    while (active()) next(); // consume through DONE before reuse, even if STOP raced EOS
++    last_reusable = false;
++}

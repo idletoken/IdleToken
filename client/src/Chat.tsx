@@ -15,7 +15,7 @@ import { useI18n } from "./i18n";
 import { inTauri } from "./platform";
 import type { ClusterApi } from "./pairing";
 import { recordProblem } from "./problems";
-import { useClusterStats, servedModelOf } from "./clusterStats";
+import { useClusterStats, servedModelOf, isStrataQwen } from "./clusterStats";
 import { attachmentFromFile, splitDataUrl, type Attachment } from "./images";
 import { getManifest } from "./models";
 import { fmtQuant } from "./format";
@@ -717,11 +717,12 @@ export default function Chat(props: {
 
   /** Does the model being served have a vision tower?
    *
-   *  Read from the manifest, never guessed from the id or the family: `qwen35`
+   *  The two preinstalled native profiles are text-only. For downloaded
+   *  models read the selected weight manifest: `qwen35`
    *  covers models with and without one, and the answer is a property of the
    *  weights we ship. False hides the attach button entirely rather than
    *  offering one that can only ever produce an engine-side refusal. */
-  const canSeeImages = !!getManifest(props.modelId)?.mmproj;
+  const canSeeImages = !isStrataQwen(props.modelId) && !!getManifest(props.modelId)?.mmproj;
 
   /** Pictures staged for the next turn. Cleared by send(), so a half-composed
    *  attachment never leaks into an unrelated conversation. */
