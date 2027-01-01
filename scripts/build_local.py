@@ -72,6 +72,56 @@ def private_dir(folder, *, parent=False):
         raise ValueError("Expected a private per-user directory")
 
 
+def cached_component(root, pack):
+    """Only skip the import when the installed object is still complete.
+
+    The host alone may quarantine a damaged tree and assemble a runnable view.
+    Check only names from the reviewed index, never traverse unexpected entries.
+    """
+    from audit_local import Review
+    review = Review()
+    children = {}
+    for member in pack["files"]:
+        relative = Path(member["path"])
+        if relative.anchor or not relative.parts or ".." in relative.parts:
+            raise ValueError("Unsafe component member")
+        parent = root
+        for name in relative.parts:
+            children.setdefault(parent, set()).add(name)
+            parent = parent / name
+    # Check parents before opening any descendant, including on Windows.
+    for folder in sorted(children, key=lambda p: len(p.parts)):
+        info = review.observe(folder, directory=True)
+        if not WINDOWS and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+            raise ValueError("Unsafe component cache directory")
+        if {entry.name for entry in folder.iterdir()} != children[folder]:
+            return False
+    for member in pack["files"]:
+        path = root / member["path"]
+        # Native views legitimately hard-link files from the installed object.
+        links = path.lstat().st_nlink
+        info = review.observe(path, links=links)
+        if not WINDOWS and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+            raise ValueError("Unsafe component cache member")
+        if (info.st_size != member["bytes"]
+                or not WINDOWS and member["executable"] and not info.st_mode & 0o100
+                or review.file(path, links=links)[2] != member["sha256"]):
+            return False
+    review.finish()
+    return True
+
+
+def check_existing_transfer(path, pack):
+    from audit_local import Review
+    review = Review()
+    info = review.observe(path)
+    if (not WINDOWS and (info.st_uid != os.geteuid() or info.st_mode & 0o077)
+            or info.st_size != pack["bytes"] or review.file(path)[2] != pack["sha256"]):
+        raise ValueError(f"Unverified existing transfer {path.name} left intact. "
+                         "Close the desktop and check the local build recovery instructions.")
+    review.finish()
+
+
 def import_local_objects():
     """Copy verified gzip objects only. The host independently verifies and installs them."""
     from audit_local import components, packs
@@ -84,7 +134,11 @@ def import_local_objects():
     for item in index["packs"].values():
         name = item["sha256"]
         target = folder / (name + ".part")
-        if os.path.lexists(target) or os.path.lexists(folder / name):
+        installed = folder / name
+        if os.path.lexists(installed) and cached_component(installed, item):
+            continue
+        if os.path.lexists(target):
+            check_existing_transfer(target, item)
             continue
         # Create in this directory and publish without replacing an interrupted
         # transfer or an object installed concurrently by the app.
@@ -98,7 +152,7 @@ def import_local_objects():
                 os.link(staged, target)
                 added += 1
             except FileExistsError:
-                pass
+                check_existing_transfer(target, item)
     print(f"Imported {added} verified component object(s). Existing files left in place.")
 
 

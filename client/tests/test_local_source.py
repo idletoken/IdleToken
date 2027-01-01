@@ -1,9 +1,12 @@
 """Local-only bootstrap, plan scope, cold startup and artifact format regressions."""
+from contextlib import ExitStack, redirect_stdout
 import gzip
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,6 +17,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "local-engine"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import audit_local
+import build_local
 import component_packs as packs
 from session_state import NativeLifetime, SessionBoundary, StartupCheck
 import serve_local
@@ -236,6 +242,155 @@ class SourceTests(unittest.TestCase):
             for invalid_path in ("../file", "native/file.zip", "native/a\\b", "native/a:payload"):
                 with self.assertRaises(ValueError):
                     check(stream, invalid_path)
+
+
+class LocalSeedTests(unittest.TestCase):
+    """Exercise the real cache import with a verified, two-member gzip object."""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.app = self.root / "app"
+        self.app.mkdir(mode=0o700)
+        self.cache = self.app / "inference-v1"
+        source = self.root / "components"
+        source.mkdir()
+        members = {"native/LICENSE": b"example notice", "native/runner": b"example program"}
+        self.raw = gzip.compress(b"".join(members.values()), mtime=0)
+        digest = sha256(self.raw).hexdigest()
+        self.pack = dict(bytes=len(self.raw), sha256=digest, shared=None, files=[
+            dict(path=name, bytes=len(data), executable=name.endswith("/runner"),
+                 sha256=sha256(data).hexdigest()) for name, data in members.items()
+        ])
+        index = dict(target="linux-x64", packs={"example": self.pack})
+        self.source = source / packs.filename(index["target"], self.pack)
+        self.source.write_bytes(self.raw)
+        self.source.chmod(0o600)
+        packs.verify_archive(self.source, self.pack)
+        self.part = self.cache / (digest + ".part")
+        self.expanded = self.cache / digest
+        self.runner = self.expanded / "native/runner"
+        stack.enter_context(patch.object(audit_local, "components", return_value=(source, index)))
+        stack.enter_context(patch.object(build_local, "cache_dir", return_value=self.app))
+        stack.enter_context(redirect_stdout(io.StringIO()))
+
+    def expand(self):
+        self.cache.mkdir(mode=0o700, parents=True)
+        self.expanded.mkdir(mode=0o700)
+        packs.verify_archive(self.source, self.pack, self.expanded)
+        (self.expanded / "native/LICENSE").chmod(0o600)
+
+    def snapshot(self, path):
+        # Compare names, identities and contents without walking through a link.
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            contents = os.readlink(path)
+        elif stat.S_ISDIR(info.st_mode):
+            contents = {p.name: self.snapshot(p) for p in path.iterdir()}
+        else:
+            contents = path.read_bytes()
+        return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_mtime_ns, contents
+
+    def assert_rejected_unchanged(self):
+        before = self.snapshot(self.root)
+        with self.assertRaises(ValueError):
+            build_local.import_local_objects()
+        self.assertEqual(self.snapshot(self.root), before)
+
+    def assert_repair_staged(self):
+        before = self.snapshot(self.expanded)
+        build_local.import_local_objects()
+        self.assertEqual(self.part.read_bytes(), self.raw)
+        self.assertEqual(self.snapshot(self.expanded), before)
+        self.assertEqual(set(self.cache.iterdir()), {self.expanded, self.part})
+
+    def test_import_once_and_reuse_complete_transfer(self):
+        build_local.import_local_objects()
+        self.assertEqual(list(self.cache.iterdir()), [self.part])
+        self.assertEqual(self.part.read_bytes(), self.raw)
+        self.assertFalse(self.part.samefile(self.source))
+        self.assertEqual(self.part.stat().st_nlink, 1)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.part.stat().st_mode), 0o600)
+        before = self.snapshot(self.root)
+        build_local.import_local_objects()
+        self.assertEqual(self.snapshot(self.root), before)
+
+    def test_valid_expansion_with_hardlinked_view_needs_no_transfer(self):
+        self.expand()
+        os.link(self.runner, self.cache / "view-runner")
+        before = self.snapshot(self.root)
+        build_local.import_local_objects()
+        self.assertEqual(self.snapshot(self.root), before)
+
+    def test_missing_member_preserves_remaining_files(self):
+        self.expand()
+        self.runner.unlink()
+        self.assert_repair_staged()
+
+    def test_extra_member_is_neither_trusted_nor_deleted(self):
+        self.expand()
+        extra = self.runner.parent / "extra"
+        extra.write_bytes(b"unrelated")
+        extra.chmod(0o600)
+        self.assert_repair_staged()
+
+    def test_same_size_corruption_requires_repair(self):
+        self.expand()
+        self.runner.write_bytes(b"x" * self.runner.stat().st_size)
+        self.assert_repair_staged()
+
+    def test_changed_index_cannot_point_outside_the_expansion(self):
+        self.expand()
+        # Inject a changed member after source verification at the components boundary.
+        for name in ("../../components/runner", self.source.as_posix()):
+            with self.subTest(name=name), patch.dict(self.pack["files"][1], path=name):
+                self.assert_rejected_unchanged()
+
+    def test_incomplete_transfer_is_preserved_even_with_missing_member(self):
+        self.expand()
+        self.runner.unlink()
+        self.part.write_bytes(self.raw[:-1])
+        self.part.chmod(0o600)
+        self.assert_rejected_unchanged()
+
+    def test_full_length_wrong_transfer_is_preserved(self):
+        self.cache.mkdir(mode=0o700, parents=True)
+        self.part.write_bytes(self.raw[:-1] + bytes([self.raw[-1] ^ 1]))
+        self.part.chmod(0o600)
+        self.assert_rejected_unchanged()
+
+    def test_transfer_cannot_be_a_hardlink_even_to_the_verified_source(self):
+        self.cache.mkdir(mode=0o700, parents=True)
+        os.link(self.source, self.part)
+        self.assert_rejected_unchanged()
+
+    def reject_link(self, path, target):
+        try:
+            path.symlink_to(target, target_is_directory=target.is_dir())
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Creating a symbolic link requires Windows developer mode or permission")
+            raise
+        self.assert_rejected_unchanged()
+
+    def test_transfer_cannot_link_to_a_valid_archive(self):
+        self.cache.mkdir(mode=0o700, parents=True)
+        self.reject_link(self.part, self.source)
+
+    def test_expanded_root_cannot_link_to_a_valid_tree(self):
+        self.expand()
+        self.reject_link(self.expanded, self.expanded.rename(self.root / "outside"))
+
+    def test_nested_directory_cannot_link_outside(self):
+        self.expand()
+        folder = self.runner.parent
+        self.reject_link(folder, folder.rename(self.root / "outside"))
+
+    def test_member_cannot_link_to_matching_external_bytes(self):
+        self.expand()
+        self.reject_link(self.runner, self.runner.rename(self.root / "outside"))
 
 
 if __name__ == "__main__":

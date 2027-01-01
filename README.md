@@ -49,7 +49,7 @@ python3 -B scripts/build_local.py seed
 python3 -B scripts/build_local.py run
 ```
 
-The first build can fetch toolchain dependencies and pinned backend inputs. `seed` verifies and imports components you just built. Models are separate. Select your existing directory in **Settings** before starting to reuse verified weights. See [offline inputs and auditing](docs/local-source-build.md#offline-inputs-and-audit).
+The first build can fetch dependencies and pinned backend inputs. Run `seed` before the first launch and after a component changes. Your locally built archives may have no matching download online. Models are separate. To reuse verified weights, select the writable folder with the [catalog](client/local-engine/catalog.json) file layout in **Settings**. See [offline inputs and auditing](docs/local-source-build.md#offline-inputs-and-audit).
 
 ## What is open source?
 
