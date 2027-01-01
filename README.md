@@ -22,7 +22,7 @@ Start a model once and use it in the desktop chat, a coding assistant or another
 
 ## Start the service
 
-1. Open **Local AI**. On a metered connection, wait for the download estimate. Starting while the size is unknown can use tens of gigabytes. IdleToken checks for missing files again at startup.
+1. Open **Service** if you built the desktop from source, or **Local AI** in the official app. On a metered connection, wait for the download estimate. Starting while the size is unknown can use tens of gigabytes. IdleToken checks for missing files again at startup.
 2. Choose **Start service** once. IdleToken checks the hardware, selects a compatible model and backend, downloads missing files, verifies them and starts the service. You can follow progress or cancel. Verified files and usable partial downloads are kept.
 3. Select **Start chatting** and send a short message. To choose a model, precision, context or resource ceiling yourself, stop the service and open **Customize**. If those settings cannot work together, the client explains the constraint.
 
