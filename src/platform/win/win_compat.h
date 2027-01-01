@@ -3,6 +3,25 @@
  * sysconf() calls resolve. Implementation in win_compat.c. */
 #ifndef IDLETOKEN_WIN_COMPAT_H
 #define IDLETOKEN_WIN_COMPAT_H
+#if defined(_WIN32) || defined(IDLETOKEN_WIN_PARENT_UNIT)
+#include <stdint.h>
+
+/* Keep this predicate free of Windows calls for negative-control tests on
+ * the build host. A recycled numeric PID can never establish ownership. */
+static inline int idletoken_parent_matches(const char *claim, uint32_t kernel_parent,
+        uint32_t current, uint64_t parent_created, uint64_t current_created) {
+    if (!claim || !*claim || *claim == '0' || kernel_parent <= 1 ||
+        kernel_parent == current || !parent_created || parent_created >= current_created)
+        return 0;
+    uint64_t value = 0;
+    for (const char *s = claim; *s; ++s) {
+        if (*s < '0' || *s > '9') return 0;
+        value = value * 10 + (unsigned)(*s - '0');
+        if (value > UINT32_MAX) return 0;
+    }
+    return kernel_parent == value;
+}
+#endif
 #ifdef _WIN32
 
 #include <stddef.h>
@@ -18,6 +37,12 @@
 #include <sys/stat.h>
 #define stat  _stati64
 #define fstat _fstati64
+
+/* UTF-8 argv/environment and the startup path contract (win_utf8.c). This
+ * header is force-included on Windows, so every translation unit gets the
+ * UTF-8 getenv() and the wide-path helpers even where win_compat.h itself is
+ * not otherwise needed. POSIX builds never see it. */
+#include "win_utf8.h"
 
 /* sysconf names ds4 uses. */
 #define _SC_PAGESIZE         1
@@ -36,15 +61,10 @@ extern "C" {
 
 /* Opt-in parent-death (Windows PR_SET_PDEATHSIG analogue): exit when the
  * launching client dies. Reads IDLETOKEN_DIE_WITH_PARENT + IDLETOKEN_PARENT_PID;
- * no-op when either is unset. */
+ * no-op only when the former is unset. Both desktop builds bind the same
+ * kernel-reported parent once, before loading any local package. */
 void    idletoken_die_with_parent(void);
-
-/* Fail closed unless the executable's UTF-8 active-code-page manifest is
- * actually in force. Every path crossing Rust -> native argv/env and every
- * narrow CRT/Win32 file API in the native sidecars relies on this contract.
- * Returning an error is safer than turning a Chinese username into "????"
- * and then opening, deleting, or binding a different path. */
-int     idletoken_win_require_utf8_paths(void);
+int     idletoken_desktop_parent_live(void);
 
 /* Print what inbound access this port needs. It does NOT change the firewall:
  * the installer provisions program rules while elevated (2026-09-02, see

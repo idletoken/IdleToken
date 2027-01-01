@@ -1,45 +1,21 @@
-/* ============================================================================
-   IdleToken client — visual identity (in step with the portal:
-   platform/packages/web/src/styles.css). Sourced from the brand logo:
-   distributed idle nodes converging into a token that gets lit up.
-   Primary = electric blue #2563EB (the system, actions, capacity).
-   Spark    = amber #F59E0B (brand mark, in-progress states, warnings).
-   Live     = green #16A34A (online / ready / serving — health is green;
-   amber for "all is well" read as a warning, 2026-08-15).
-   Display = Space Grotesk (headings & wordmark) / body = IBM Plex Sans /
-   data = IBM Plex Mono (every number — GB, layers, tokens, credits, ports —
-   is monospaced: the product's unit is the number).
-   ========================================================================= */
-
 :root {
-  --font-display: "Space Grotesk", "IBM Plex Sans", system-ui, sans-serif;
-  --font-body: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-display: "Space Grotesk", "IBM Plex Sans", "IdleToken UI SC", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", "IdleToken UI SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", "IdleToken UI SC", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-content: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
 
-  /* brand palette — identical hues to the portal */
   --electric: #2563eb;
   --electric-2: #3b82f6;
   --electric-ink: #1d4ed8;
   --spark: #f59e0b;
   --spark-2: #fbbf24;
-  --void: #0b1120; /* network night — local dark surfaces (engine logs) */
+  --void: #0b1120;
   --paper: #f6f8fc;
 
-  /* Health/liveness — green (2026-08-15, was the brand amber). "Serving" in
-     amber read as a warning: yellow means "attention" everywhere else in
-     computing, and the one state that means "all is well" was the one drawn in
-     it. Amber stays for what it is good at — in-progress (loading, probing)
-     and genuine warnings — and for the brand mark. Three tiers, same hue:
-     --live for dots/fills, --live-ink for text on light tints (green-700,
-     AA on the 12% tint), --live-2 for text on dark surfaces. */
   --live: #16a34a;
   --live-ink: #15803d;
   --live-2: #4ade80;
 
-  /* legacy semantic aliases, kept so every existing class stays in-brand.
-     --amber* is now the PRIMARY accent (electric blue): buttons, toggles,
-     sliders, active nav, this-node, capacity. --teal is LIVENESS (green):
-     online / ready / coordinator / running / serving. */
   --amber: var(--electric);
   --amber-soft: var(--electric-2);
   --teal: var(--live);
@@ -50,7 +26,6 @@
   --tick-gap: 3px;
   --maxw: 960px;
 
-  /* default (pre-JS paint) = the portal's light paper system */
   --bg: #f6f8fc;
   --bg-grad: radial-gradient(1200px 700px at 80% -10%, #ffffff 0%, #f6f8fc 60%);
   --surface: #ffffff;
@@ -65,8 +40,8 @@
   --amber-glow: 0 0 0 1px rgba(37, 99, 235, 0.25), 0 6px 20px -10px rgba(37, 99, 235, 0.35);
 }
 
-/* ---- light (explicit; matches :root paper defaults) ---------------------- */
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f6f8fc;
   --bg-grad: radial-gradient(1200px 700px at 80% -10%, #ffffff 0%, #f6f8fc 60%);
   --surface: #ffffff;
@@ -81,9 +56,9 @@
   --amber-glow: 0 0 0 1px rgba(37, 99, 235, 0.25), 0 6px 20px -10px rgba(37, 99, 235, 0.35);
 }
 
-/* ---- dark (same palette, network-night variant on --void / --ink) -------- */
 [data-theme="dark"] {
-  --live: #22c55e; /* one step brighter: green-600 dots sink into the navy */
+  color-scheme: dark;
+  --live: #22c55e;
   --bg: #0b1120;
   --bg-grad: radial-gradient(1200px 700px at 78% -8%, #131c31 0%, #0b1120 58%);
   --surface: #131c31;
@@ -115,498 +90,18 @@ body {
   color: var(--ink);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-  /* Explicit, because `normal` resolves from the font that actually draws the
-     glyphs: IBM Plex Sans has no CJK coverage, so Chinese text falls back to a
-     system font whose normal line box is taller. Measured at 14px: 18.5px for
-     "Settings", 20px for "设置". Every text row in the app grew by that 1.5px
-     when the language flipped, and since rows stack, the whole page visibly
-     jumped. 1.35 sits between the two (18.9px) so neither language moves much
-     from how it looked before. Components that set their own line-height
-     (paragraphs at 1.5/1.6, headings at 1.2) were already immune and keep it. */
+
   line-height: 1.35;
 }
 
-/* Form controls do NOT inherit line-height — the UA sets it on them via the
-   `font` shorthand, so every button in the app was still sizing its line box
-   from `normal` (and growing 1.5px on the CJK fallback) even after body set an
-   explicit one. The nav buttons, the status pill and every btn-primary are in
-   that set, which is most of the chrome that visibly jumped. */
 button,
 input,
 select,
 textarea {
+  font-family: inherit;
   line-height: inherit;
-}
-
-/* App shell, not a document. `height` (not just `min-height`) is what makes it
-   one: with min-height alone the shell GROWS with its content, the whole page
-   scrolls, and the top bar — nav, cluster status, account — scrolls away with
-   it. That is exactly what a long chat did. Bounding the shell to the window
-   hands the scrolling to .app__content (and to .chat__scroll inside it), which
-   already ask for it, so chrome stays put and only the content moves. */
-.app {
-  height: 100%;
-  background: var(--bg-grad);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden; /* the shell never scrolls; its content pane does */
-  transition: background 0.35s ease, color 0.35s ease;
-}
-
-/* ---- top bar ------------------------------------------------------------- */
-.topbar {
-  container-type: inline-size;
-  padding: 18px clamp(18px, 4vw, 40px);
-  border-bottom: 1px solid var(--line);
-  flex: none; /* chrome keeps its height; the content pane absorbs the rest */
-}
-
-.topbar__layout {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-/* Keep the brand/navigation and global actions as two explicit layout units.
-   Previously the brand itself was the first flex item allowed to shrink. Its
-   box became narrower during a resize while the wordmark kept painting at its
-   natural width, so it visibly crossed into the Chat button. */
-.topbar__primary,
-.topbar__actions {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  min-width: 0;
-}
-
-.topbar__primary {
-  flex: none;
-}
-
-.topbar__actions {
-  flex: none;
-  margin-left: auto;
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-right: auto;
-  flex: none;
-}
-
-.brand__mark {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 20px;
-  letter-spacing: -0.02em;
-  color: var(--ink);
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-}
-
-/* the wordmark carries the logo icon as a prefix (as in the portal .brand) */
-.brand__mark::before {
-  content: "";
-  width: 1.08em;
-  height: 1.08em;
-  background: url("/brand/IdleToken_icon.svg") center / contain no-repeat;
-  flex: none;
-}
-
-.brand__mark b {
-  color: var(--spark);
-  font-weight: 600;
-}
-
-/* status pill — a button since the 2026-07 UX pass: it opens the cluster panel */
-.pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  /* Sized for the longest label it can hold ("Cluster ready"), not for the
-     current one: the pill sits in the fixed right-hand cluster of the topbar,
-     so any width change of its own shoves the language and theme buttons
-     sideways. It changes on language AND on cluster state, and reserving once
-     covers both. */
-  min-width: 128px;
-  gap: 8px;
-  font-family: var(--font-body);
-  font-size: 12.5px;
-  font-weight: 500;
-  padding: 6px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  color: var(--ink-dim);
-  background: var(--surface);
-  cursor: pointer;
-  transition: border-color 0.2s, color 0.2s;
-}
-
-.pill:hover {
-  color: var(--ink);
-  border-color: var(--amber);
-}
-
-.pill:disabled {
-  opacity: 0.48;
-  cursor: default;
-}
-
-.topbar__market-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-}
-
-.pill--market {
-  /* Both marketplace controls keep the same footprint through label and
-     state changes; otherwise the longer overflow label flexes by itself as
-     the window is resized. */
-  width: 128px;
-  min-width: 128px;
-  flex: 0 0 128px;
-}
-
-.pill__dot {
-  width: 8px;
-  height: 8px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--ink-faint);
-}
-
-.pill__label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pill--standalone .pill__dot {
-  background: var(--amber);
-  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.16);
-}
-
-.pill--ready .pill__dot {
-  background: var(--teal);
-  box-shadow: 0 0 0 4px rgba(22, 163, 74, 0.18);
-}
-
-/* Keep the state indicator's color while the pending action is locked. */
-.pill--share:disabled {
-  opacity: 1;
-}
-
-/* icon buttons */
-.iconbtn {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 500;
-  min-width: 40px;
-  height: 34px;
-  padding: 0 11px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-  color: var(--ink-dim);
-  cursor: pointer;
-  transition: border-color 0.2s, color 0.2s, transform 0.05s;
-}
-
-/* The two icon buttons whose CONTENT is words, not a glyph: the language toggle
-   shows the other language's name ("中文" ↔ "EN") and the account button says
-   "Sign in" / "登录". Both sit in the topbar's right-hand cluster, where a few
-   px of width difference slides its neighbours. Reserve the wider label. */
-.iconbtn--lang { min-width: 52px; }
-.iconbtn--signin { min-width: 80px; }
-
-.iconbtn:hover {
-  color: var(--ink);
-  border-color: var(--amber);
-}
-
-.iconbtn:active {
-  transform: translateY(1px);
-}
-
-.iconbtn:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 2px;
-}
-
-/* ---- main ---------------------------------------------------------------- */
-.main {
-  width: 100%;
-  max-width: var(--maxw);
-  margin: 0 auto;
-  padding: clamp(22px, 4vw, 44px) clamp(18px, 4vw, 40px) 56px;
-  flex: 1;
-}
-
-/* Section labels: sans, not mono (2026-07 UX pass) — mono is for DATA
-   (numbers, addresses, code), labels read as product chrome. */
-.eyebrow {
-  font-family: var(--font-display);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--ink-faint);
-}
-
-.node-title {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin: 8px 0 22px;
-}
-
-.node-title h1 {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: clamp(28px, 5vw, 40px);
-  letter-spacing: -0.02em;
   margin: 0;
 }
-
-.node-title .os {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  color: var(--ink-dim);
-  padding: 3px 10px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-}
-
-/* hero grid: GPU card + pipeline spine */
-.hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
-  gap: 18px;
-}
-
-.card {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 22px;
-  box-shadow: var(--shadow);
-  min-width: 0; /* let grid/flex children shrink instead of forcing overflow */
-}
-
-.card__label {
-  font-family: var(--font-display);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-faint);
-  margin-bottom: 12px;
-}
-
-.gpu-name {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 21px;
-  line-height: 1.2;
-  letter-spacing: -0.01em;
-}
-
-.gpu-cc {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  color: var(--teal);
-  margin-top: 4px;
-}
-
-.gpu-cc .unified {
-  color: var(--amber);
-}
-
-/* the VRAM bar: usable (amber) then system-reserved (muted) */
-.membar {
-  margin-top: 20px;
-}
-
-.membar__head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  margin-bottom: 8px;
-}
-
-.membar__head .k {
-  font-size: 13px;
-  color: var(--ink-dim);
-}
-
-.membar__head .v {
-  font-family: var(--font-mono);
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.membar__head .v .unit {
-  color: var(--ink-faint);
-  font-weight: 400;
-  font-size: 12px;
-  margin-left: 2px;
-}
-
-.track {
-  height: 12px;
-  border-radius: 999px;
-  background: var(--tick-off);
-  overflow: hidden;
-  display: flex;
-}
-
-.track__usable {
-  height: 100%;
-  background: linear-gradient(90deg, var(--amber), var(--amber-soft));
-}
-
-.track__used {
-  height: 100%;
-  background: repeating-linear-gradient(
-    -45deg,
-    var(--line-strong),
-    var(--line-strong) 4px,
-    transparent 4px,
-    transparent 8px
-  );
-}
-
-.track__legend {
-  display: flex;
-  gap: 16px;
-  margin-top: 9px;
-  font-size: 12px;
-  color: var(--ink-dim);
-}
-
-.track__legend i {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  margin-right: 6px;
-  vertical-align: baseline;
-}
-
-.dot-usable {
-  background: var(--amber);
-}
-
-.dot-used {
-  background: var(--line-strong);
-}
-
-/* ---- signature: the 43-layer pipeline spine ------------------------------ */
-.spine-card {
-  display: flex;
-  flex-direction: column;
-}
-
-.spine {
-  display: flex;
-  gap: var(--tick-gap);
-  align-items: flex-end;
-  height: 92px;
-  margin: 6px 0 14px;
-}
-
-.tick {
-  flex: 1;
-  border-radius: 3px;
-  background: var(--tick-off);
-  height: 42%;
-  transition: height 0.5s cubic-bezier(0.2, 0.9, 0.2, 1), background 0.4s;
-}
-
-.tick--on {
-  background: linear-gradient(180deg, var(--amber-soft), var(--amber));
-  box-shadow: var(--amber-glow);
-  height: 100%;
-}
-
-.spine-caption {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 18px;
-  letter-spacing: -0.01em;
-}
-
-.spine-caption b {
-  color: var(--amber);
-}
-
-.spine-hint {
-  font-size: 12.5px;
-  color: var(--ink-faint);
-  margin-top: 6px;
-  line-height: 1.5;
-}
-
-.spine-scale {
-  display: flex;
-  justify-content: space-between;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--ink-faint);
-  margin-top: -8px;
-  margin-bottom: 14px;
-}
-
-/* ---- stat tiles ---------------------------------------------------------- */
-.tiles {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 14px;
-  margin-top: 18px;
-}
-
-.tile {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  padding: 16px;
-}
-
-.tile__k {
-  font-size: 12px;
-  color: var(--ink-dim);
-  margin-bottom: 10px;
-}
-
-.tile__v {
-  font-family: var(--font-mono);
-  font-weight: 600;
-  font-size: 22px;
-  letter-spacing: -0.01em;
-}
-
-.tile__v .unit {
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--ink-faint);
-  margin-left: 3px;
-}
-
-/* ---- CTA ----------------------------------------------------------------- */
-.cta-row {
-  margin-top: 28px;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-
 .btn-primary {
   font-family: var(--font-display);
   font-weight: 600;
@@ -633,982 +128,6 @@ textarea {
   outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
-
-.cta-hint {
-  font-size: 12.5px;
-  color: var(--ink-faint);
-  max-width: 300px;
-  line-height: 1.5;
-}
-
-/* ---- dev-fixture banner (honesty: never let placeholder read as real) ---- */
-.fixture {
-  display: flex;
-  gap: 14px;
-  align-items: flex-start;
-  margin-bottom: 22px;
-  padding: 13px 16px;
-  border-radius: var(--radius-sm);
-  border: 1px dashed var(--amber);
-  background: color-mix(in srgb, var(--amber) 9%, transparent);
-}
-
-.fixture__badge {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  color: #fff;
-  background: var(--amber);
-  padding: 4px 8px;
-  border-radius: 5px;
-  white-space: nowrap;
-  margin-top: 1px;
-}
-
-.fixture__text b {
-  font-size: 13px;
-}
-
-.fixture__text p {
-  margin: 3px 0 0;
-  font-size: 12.5px;
-  color: var(--ink-dim);
-  line-height: 1.5;
-}
-
-/* ---- loading / error ----------------------------------------------------- */
-.center-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 16px;
-  padding: 80px 20px;
-  text-align: center;
-}
-
-.spinner {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  border: 3px solid var(--tick-off);
-  border-top-color: var(--amber);
-  animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.center-state .msg {
-  color: var(--ink-dim);
-  font-size: 14px;
-}
-
-.center-state .err {
-  color: var(--bad);
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  max-width: 460px;
-  word-break: break-word;
-}
-
-/* ---- settings modal ------------------------------------------------------ */
-.modal-scrim {
-  position: fixed;
-  inset: 0;
-  background: rgba(6, 8, 14, 0.62);
-  -webkit-backdrop-filter: blur(3px); /* WKWebView (macOS/iOS) + Safari */
-  backdrop-filter: blur(3px);
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: clamp(16px, 6vh, 64px) 16px;
-  overflow-y: auto;
-  z-index: 50;
-}
-
-.modal {
-  width: 100%;
-  max-width: 460px;
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  box-shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.7);
-  padding: 22px;
-}
-
-.modal__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 18px;
-}
-
-.modal__head h2 {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 22px;
-  letter-spacing: -0.01em;
-  margin: 0;
-}
-
-.modal__foot {
-  margin-top: 22px;
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
-/* ---- sharing blocked by the marketplace version floor --------------------- */
-/* The dialog's whole content is a gap between two numbers, so the numbers get
-   the layout and the prose gets out of the way. Uses the same surface, line and
-   radius tokens as every other panel — this is a normal product state, not an
-   error, and styling it like an alert would overstate what happened. */
-.modal--share-version { max-width: 420px; }
-
-.share-version__versions {
-  display: flex;
-  align-items: stretch;
-  gap: 10px;
-  margin: 0 0 18px;
-}
-
-.share-version__cell {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 11px 13px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-}
-
-/* The version they need is the actionable half, so it carries the accent the
-   rest of the product uses for "this is the thing to act on". */
-.share-version__cell--need {
-  background: color-mix(in srgb, var(--amber) 7%, var(--surface));
-  border-color: color-mix(in srgb, var(--amber) 34%, var(--line));
-}
-
-.share-version__label {
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--ink-faint);
-}
-
-.share-version__value {
-  font: 600 17px/1 var(--font-mono);
-  color: var(--ink);
-}
-
-.share-version__cell--need .share-version__value { color: var(--electric-ink); }
-[data-theme="dark"] .share-version__cell--need .share-version__value { color: var(--electric-2); }
-
-.share-version__arrow {
-  align-self: center;
-  color: var(--ink-faint);
-  font-size: 15px;
-}
-
-.share-version__lead { margin: 0 0 10px; }
-
-.share-version__note {
-  margin: 0;
-  color: var(--ink-faint);
-  font-size: 13px;
-  line-height: 1.5;
-}
-
-/* ---- update prompt ------------------------------------------------------- */
-.update__meta {
-  margin: 4px 0 0;
-  color: var(--ink-faint);
-  font-size: 13px;
-}
-
-/* Release notes are arbitrary length and arrive from the feed, so they get a
-   ceiling of their own rather than growing the dialog past the viewport. */
-.update__notes {
-  max-height: 34vh;
-  overflow-y: auto;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  font-size: 14px;
-}
-
-.update__progress {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 16px;
-}
-
-/* The download bar spans the dialog; .wrow__bar is otherwise a 120px inline
-   sliver sized for a table row. */
-.update__progress .wrow__bar {
-  flex: 1 1 auto;
-}
-
-.update__error {
-  margin-top: 16px;
-  color: var(--bad);
-  font-size: 13px;
-  word-break: break-word;
-}
-
-.setting-group {
-  padding: 18px 0;
-  border-top: 1px solid var(--line);
-}
-
-.setting-group:first-of-type {
-  border-top: none;
-  padding-top: 0;
-}
-
-.setting-group__label {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--ink-faint);
-  margin-bottom: 14px;
-}
-
-.setting-hint {
-  font-size: 12px;
-  color: var(--ink-faint);
-  line-height: 1.5;
-  margin: 12px 0 0;
-}
-
-.setting-row {
-  margin-bottom: 14px;
-}
-
-.setting-row:last-child {
-  margin-bottom: 0;
-}
-
-.setting-row--inline {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.setting-row__head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  margin-bottom: 8px;
-}
-
-.setting-row__k {
-  font-size: 14px;
-  color: var(--ink-dim);
-}
-
-.setting-row__v {
-  font-family: var(--font-mono);
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--amber);
-}
-
-/* range slider */
-.slider {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--tick-off);
-  outline: none;
-}
-
-.slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: linear-gradient(180deg, var(--amber-soft), var(--amber));
-  box-shadow: var(--amber-glow);
-  cursor: pointer;
-}
-
-.slider::-moz-range-thumb {
-  width: 18px;
-  height: 18px;
-  border: none;
-  border-radius: 50%;
-  background: var(--amber);
-  cursor: pointer;
-}
-
-.slider:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 4px;
-}
-
-/* segmented control (language / theme) */
-.segmented {
-  display: inline-flex;
-  padding: 3px;
-  gap: 3px;
-  border-radius: 9px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface-2);
-}
-
-.segmented__opt {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  padding: 6px 14px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ink-dim);
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-
-/* Unselected items had no hover feedback at all -- there was a transition but no
-   :hover, so they did not look clickable. Use a low-opacity mix of ink, which
-   separates from the --surface-2 background in both light and dark themes. */
-.segmented__opt:hover:not(.is-on) { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
-
-.segmented__opt.is-on {
-  background: var(--amber);
-  color: #fff;
-  font-weight: 600;
-}
-
-.segmented__opt:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 2px;
-}
-
-/* model radio list */
-.model-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.model-opt {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap; /* lets the selected row's weight status drop to its own line */
-  gap: 10px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-
-/* Download-manager card (2026-08-15): a clickable header that unfolds the
-   card, then one precision dropdown + one weights row for the precision being
-   viewed. Unfolding is browsing — what runs is chosen on the Cluster page. */
-.model-opt--rows {
-  display: block;
-  cursor: default;
-}
-.model-opt__head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  cursor: pointer;
-}
-.model-opt__deploy--busy {
-  color: var(--accent);
-  border-color: var(--accent);
-}
-/* The sizes inside a brand card (2026-08-15). Chips rather than rows: a
-   brand has a handful of sizes and they read as a ladder, so they wrap onto
-   one or two lines instead of costing a full row each. */
-.model-sizes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
-}
-.model-size {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  padding: 5px 10px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-.model-size:hover { border-color: var(--accent); }
-.model-size.is-on {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-}
-.model-size__name { font-size: 13px; font-weight: 600; }
-.model-size__params {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--ink-faint);
-}
-
-.model-variant {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding: 7px 0 7px 12px;
-  margin-top: 8px;
-  border-top: 1px dashed var(--line);
-}
-.model-variant__q {
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  min-width: 64px;
-}
-.model-variant__size {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-faint);
-}
-.model-variant .wrow {
-  margin-left: auto;
-}
-
-.model-opt.is-on {
-  border-color: var(--amber);
-  background: color-mix(in srgb, var(--amber) 8%, transparent);
-}
-
-.model-opt input {
-  accent-color: var(--amber);
-}
-
-.model-opt__name {
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.model-opt__params {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-faint);
-  margin-left: auto;
-}
-
-/* How this model deploys (one machine vs a cluster). Sits after the params on
-   the same line; margin-left:auto is already spent there, so this only needs
-   its own gap. */
-.model-opt__deploy {
-  font-size: 11px;
-  letter-spacing: 0.02em;
-  color: var(--ink-faint);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 1px 8px;
-  margin-left: 10px;
-  white-space: nowrap;
-}
-
-/* Weight status belongs to a model row and claims one full line below that
-   model's identity. Deployment choices consume readiness; they do not repeat
-   this control. */
-.wrow {
-  flex-basis: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--ink-dim);
-  cursor: default;
-}
-
-/* Long endpoint/error text must not shove the Cancel button off the row. */
-.wrow__msg {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* ---- stored weights (Settings -> Model & storage) ------------------------- */
-.stored {
-  margin: 2px 0 6px;
-}
-
-.stored__head {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  font-size: 11.5px;
-  color: var(--ink-faint);
-}
-
-/* The folder these rows are about. Monospace and truncating: a path is read by
-   its end as often as its start, and the tooltip carries the whole thing. */
-.stored__dir {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-}
-
-.stored__total {
-  font-variant-numeric: tabular-nums;
-}
-
-.stored__list {
-  list-style: none;
-  margin: 6px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.stored__item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  font-size: 12.5px;
-}
-
-.stored__name {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ink);
-}
-
-.stored__quant {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--ink-dim);
-}
-
-.stored__partial {
-  font-size: 11px;
-  color: var(--ink-dim);
-  border: 1px solid var(--line-strong);
-  border-radius: 5px;
-  padding: 0 5px;
-}
-
-/* Tabular so a column of sizes can be compared down the list, which is the
-   whole reason someone opens this. */
-.stored__size {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  color: var(--ink-dim);
-}
-
-/* The confirmation replaces the button in place — deleting tens of gigabytes
-   should not be one click, and should not be a modal either. */
-.stored__confirm {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.stored__ask {
-  font-size: 11.5px;
-  color: var(--ink-dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.stored__go { color: var(--bad); }
-
-.stored__err { color: var(--bad); }
-
-.wrow--ok { color: var(--ink-faint); }
-
-/* Why the last attempt stopped. Quieter than the line it hangs off, because it
-   is context for the button, not a verdict — there is no red "download failed"
-   state any more (see WeightsRow). */
-.wrow__note { color: var(--ink-faint); }
-
-.wrow__bar {
-  flex: 0 0 120px;
-  height: 5px;
-  border-radius: 3px;
-  background: var(--line);
-  overflow: hidden;
-}
-
-.wrow__bar > i {
-  display: block;
-  height: 100%;
-  background: var(--amber);
-  transition: width 0.3s ease;
-}
-
-/* row with a label (+optional hint) on the left and a control on the right */
-.setting-row__label {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding-right: 12px;
-}
-
-.setting-row__hint {
-  font-size: 11.5px;
-  color: var(--ink-faint);
-  line-height: 1.4;
-}
-
-.setting-row__control {
-  flex: none;
-}
-
-/* Path field + its Browse button. The field grows so a real Windows path
-   ("D:\AI\models") is readable without scrolling it sideways. */
-.setting-row__control--dir {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1 1 auto;
-  min-width: 0;
-  justify-content: flex-end;
-}
-
-.setting-row__control--dir .field__input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.btn-secondary--sm {
-  flex: none;
-  padding: 6px 11px;
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-
-.reserved-tag {
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-faint);
-  border: 1px solid var(--line-strong);
-  border-radius: 4px;
-  padding: 1px 5px;
-  margin-left: 8px;
-  vertical-align: middle;
-}
-
-/* toggle switch */
-.switch {
-  width: 42px;
-  height: 24px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface-2);
-  padding: 0;
-  cursor: pointer;
-  position: relative;
-  transition: background 0.18s, border-color 0.18s;
-}
-
-.switch__knob {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--ink-faint);
-  transition: transform 0.18s, background 0.18s;
-}
-
-.switch.is-on {
-  background: var(--amber);
-  border-color: var(--amber);
-}
-
-.switch.is-on .switch__knob {
-  transform: translateX(18px);
-  background: #fff;
-}
-
-.switch:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 2px;
-}
-
-.switch.is-disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-/* styled native select */
-.select {
-  font-family: var(--font-body);
-  font-size: 13.5px;
-  color: var(--ink);
-  background: var(--surface-2);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  padding: 8px 12px;
-  cursor: pointer;
-  min-width: 120px;
-}
-
-.select:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 2px;
-}
-
-/* tier picker: 5 compact cells */
-.tier-list {
-  display: flex;
-  gap: 6px;
-}
-
-.tier-opt {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 10px 4px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-
-.tier-opt:hover {
-  border-color: var(--amber);
-}
-
-.tier-opt.is-on {
-  border-color: var(--amber);
-  background: color-mix(in srgb, var(--amber) 10%, transparent);
-}
-
-.tier-opt__name {
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.tier-opt__ctx {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--ink-faint);
-}
-
-/* two fields side by side */
-.field-2 {
-  display: flex;
-  gap: 12px;
-}
-
-.field-2 .field {
-  flex: 1;
-  min-width: 0;
-}
-
-.field--sm {
-  flex: 0 0 96px;
-}
-
-/* ---- settings center (sidebar nav) --------------------------------------- */
-.settings-view {
-  display: flex;
-  width: 100%;
-  max-width: 900px;
-  height: min(82vh, 740px);
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  box-shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.7);
-  overflow: hidden;
-}
-
-.settings-nav {
-  width: 212px;
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 18px 12px;
-  background: var(--surface-2);
-  border-right: 1px solid var(--line);
-}
-
-.settings-nav__head h2 {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 19px;
-  margin: 2px 6px;
-}
-
-.settings-search {
-  font-family: var(--font-body);
-  font-size: 13px;
-  color: var(--ink);
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  padding: 8px 11px;
-}
-
-.settings-search:focus {
-  outline: none;
-  border-color: var(--amber);
-}
-
-.settings-nav__list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  overflow-y: auto;
-}
-
-.settings-nav__item {
-  font-family: var(--font-body);
-  font-size: 13.5px;
-  text-align: left;
-  padding: 8px 12px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ink-dim);
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s;
-}
-
-.settings-nav__item:hover {
-  color: var(--ink);
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
-}
-
-.settings-nav__item.is-on {
-  color: var(--ink);
-  background: color-mix(in srgb, var(--amber) 15%, transparent);
-  font-weight: 600;
-}
-
-.settings-content {
-  flex: 1;
-  min-width: 0;
-  overflow-y: auto;
-  padding: 22px 26px 0;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-}
-
-.settings-close {
-  position: absolute;
-  top: 16px;
-  right: 18px;
-  z-index: 2;
-}
-
-.settings-content__title {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 22px;
-  margin: 2px 0 16px;
-}
-
-.cat-note {
-  font-size: 12.5px;
-  color: var(--ink-dim);
-  background: color-mix(in srgb, var(--amber) 8%, transparent);
-  border: 1px dashed color-mix(in srgb, var(--amber) 45%, transparent);
-  border-radius: var(--radius-sm);
-  padding: 10px 13px;
-  margin-bottom: 16px;
-  line-height: 1.5;
-}
-
-.about-line {
-  font-size: 13px;
-  color: var(--ink-dim);
-  line-height: 1.6;
-  margin: 4px 0;
-}
-
-.settings-content__foot {
-  position: sticky;
-  bottom: 0;
-  margin-top: auto;
-  padding: 16px 0;
-  display: flex;
-  justify-content: flex-end;
-  background: linear-gradient(var(--surface-transparent, rgba(0, 0, 0, 0)), var(--surface) 40%);
-}
-
-/* inline controls used by the schema renderer */
-.slider-inline {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 190px;
-}
-
-.slider-inline .slider {
-  flex: 1;
-}
-
-.slider-inline__v {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--amber);
-  min-width: 44px;
-  text-align: right;
-}
-
-.field__input--inline {
-  width: 200px;
-  padding: 8px 11px;
-  font-size: 13.5px;
-}
-
-.field__input--num {
-  width: 92px;
-  padding: 8px 11px;
-  font-size: 13.5px;
-}
-
 .btn-secondary {
   font-family: var(--font-body);
   font-size: 13px;
@@ -1626,210 +145,15 @@ textarea {
   border-color: var(--amber);
 }
 
-/* .btn-secondary had no disabled state, so a disabled one was indistinguishable
-   from a live button — and still lit up its border on hover. */
 .btn-secondary:disabled {
   opacity: 0.45;
   cursor: default;
-}
-
-.btn-danger {
-  color: var(--bad);
-  border-color: color-mix(in srgb, var(--bad) 40%, transparent);
-}
-
-/* accent theming — remap the accent hue */
-[data-accent="teal"] {
-  --amber: #45c7be;
-  --amber-soft: #6ad9d0;
-}
-[data-accent="violet"] {
-  --amber: #9d7bff;
-  --amber-soft: #b9a0ff;
-}
-[data-accent="rose"] {
-  --amber: #f2698f;
-  --amber-soft: #f78faa;
-}
-
-/* compact density */
-[data-density="compact"] .setting-group {
-  padding: 12px 0;
-}
-[data-density="compact"] .setting-row {
-  margin-bottom: 9px;
-}
-[data-density="compact"] .card {
-  padding: 16px;
-}
-
-/* manual reduce-motion (mirrors the media query) */
-[data-reduce-motion] * {
-  animation-duration: 0.001ms !important;
-  transition-duration: 0.001ms !important;
-}
-
-/* ---- auth screen --------------------------------------------------------- */
-.modal--auth {
-  max-width: 400px;
-}
-
-.auth-subtitle {
-  font-size: 13px;
-  color: var(--ink-dim);
-  margin: 4px 0 0;
-  line-height: 1.5;
-}
-
-.auth-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 10px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  margin: 20px 0 18px;
-}
-
-.auth-tab {
-  flex: 1;
-  font-family: var(--font-body);
-  font-size: 14px;
-  font-weight: 600;
-  padding: 9px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--ink-dim);
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-
-.auth-tab:hover:not(.is-on) { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
-
-.auth-tab.is-on {
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: var(--shadow);
-}
-
-.auth-tab:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 2px;
-}
-
-.field {
-  display: block;
-  margin-bottom: 14px;
-}
-
-.field__k {
-  display: block;
-  font-size: 13px;
-  color: var(--ink-dim);
-  margin-bottom: 6px;
-}
-
-.field__input {
-  width: 100%;
-  font-family: var(--font-body);
-  font-size: 15px;
-  color: var(--ink);
-  background: var(--surface-2);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  padding: 11px 13px;
-  transition: border-color 0.15s;
-}
-
-.field__input::placeholder {
-  color: var(--ink-faint);
-}
-
-.field__input:focus {
-  outline: none;
-  border-color: var(--amber);
-}
-
-.field__hint {
-  display: block;
-  font-size: 11.5px;
-  color: var(--ink-faint);
-  margin-top: 5px;
-}
-
-.auth-error {
-  font-size: 13px;
-  color: var(--bad);
-  background: color-mix(in srgb, var(--bad) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent);
-  border-radius: var(--radius-sm);
-  padding: 10px 12px;
-  margin-bottom: 14px;
-}
-
-/* the inline "Resend it" inside the unverified-email error inherits the error
-   colour so it does not read as an unrelated accent link */
-.auth-error .linkbtn,
-.auth-error__sent {
-  color: inherit;
-  font-weight: 600;
-}
-
-.btn-block {
-  width: 100%;
-  margin-top: 4px;
 }
 
 .btn-primary:disabled {
   opacity: 0.6;
   cursor: default;
 }
-
-/* "No account yet? Create one on the website ↗" — the only route to signup in
-   a configured build; the client has no signup form of its own. */
-.auth-signup {
-  display: flex;
-  align-items: baseline;
-  justify-content: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 13px;
-  color: var(--ink-dim);
-  margin: 16px 0 0;
-}
-
-.auth-note {
-  font-size: 11.5px;
-  color: var(--ink-faint);
-  line-height: 1.5;
-  margin: 16px 0 0;
-  text-align: center;
-}
-
-/* signed-in chip + sign out */
-.cta-auth {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.user-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--ink-dim);
-}
-
-.user-chip__dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--teal);
-  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.18);
-}
-
 .linkbtn {
   font-family: var(--font-body);
   font-size: 12.5px;
@@ -1846,1921 +170,19 @@ textarea {
   filter: brightness(1.1);
 }
 
-/* ---- pairing ------------------------------------------------------------- */
-.devsim-badge {
-  display: inline-block;
-  margin-top: 6px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  color: #fff;
-  background: var(--amber);
-  padding: 3px 7px;
-  border-radius: 5px;
-}
-
-.choice {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  width: 100%;
-  text-align: left;
-  padding: 16px;
-  margin-bottom: 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-
-.choice:hover:not(:disabled) {
-  border-color: var(--amber);
-}
-
-.choice:disabled {
-  opacity: 0.52;
-  cursor: default;
-}
-
-.choice:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 2px;
-}
-
-.choice__title {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 16px;
-}
-
-.choice__hint {
-  font-size: 12.5px;
-  color: var(--ink-faint);
-}
-
-.code-input {
-  font-family: var(--font-mono);
-  font-size: 22px;
-  letter-spacing: 0.28em;
-  text-align: center;
-  text-transform: uppercase;
-}
-
-.linkbtn--center {
-  display: block;
-  margin: 14px auto 0;
-}
-
-.field__hint--err {
-  color: var(--bad);
-}
-
-.code-share {
-  padding: 16px;
-  border: 1px dashed var(--amber);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--amber) 8%, transparent);
-  margin-bottom: 18px;
-}
-
-.code-share__label {
-  font-size: 12.5px;
-  color: var(--ink-dim);
-}
-
-.code-share__row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 8px;
-}
-
-.code-share__code {
-  font-family: var(--font-mono);
-  font-weight: 600;
-  font-size: 30px;
-  letter-spacing: 0.22em;
-  color: var(--amber);
-}
-
-.peer-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 12px 0 4px;
-}
-
-.peer {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 11px 13px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-}
-
-.peer--coord {
-  border-color: color-mix(in srgb, var(--teal) 45%, var(--line));
-}
-
-.peer__dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--ink-faint);
-  flex: none;
-}
-
-.peer--coord .peer__dot {
-  background: var(--teal);
-  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.18);
-}
-
-.peer__id {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.peer__host {
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.peer__you {
-  color: var(--amber);
-  font-weight: 400;
-}
-
-.peer__gpu {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--ink-faint);
-}
-
-.peer__resources {
-  margin-top: 2px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--ink-dim);
-}
-
-.peer__role {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  color: var(--ink-dim);
-}
-
-.peer__role--coordinator {
-  color: var(--teal);
-  border-color: color-mix(in srgb, var(--teal) 45%, transparent);
-}
-
-.peer__spacer {
-  width: 0;
-}
-
-/* orchestration (P4) */
-.phase-banner {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 13px;
-  color: var(--ink-dim);
-  padding: 11px 13px;
-  margin-bottom: 4px;
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-}
-
-/* Long model starts have no trustworthy percentage from llama.cpp. This bar
-   is deliberately indeterminate: its motion says the client is still watching,
-   while the label and elapsed clock carry the useful facts. */
-.startup-progress {
-  margin-top: 14px;
-  padding: 13px 15px;
-  border: 1px solid color-mix(in srgb, var(--electric) 32%, var(--line));
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--electric) 5%, var(--surface-2));
-}
-
-.startup-progress--compact {
-  margin: 0 0 12px;
-}
-
-.startup-progress__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 14px;
-}
-
-.startup-progress__label {
-  color: var(--ink);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.startup-progress__elapsed {
-  flex: none;
-  color: var(--ink-faint);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
-.startup-progress__track {
-  height: 5px;
-  margin-top: 10px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--electric) 13%, var(--line));
-}
-
-.startup-progress__track > i {
-  display: block;
-  width: 38%;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, transparent, var(--electric), transparent);
-  animation: startup-scan 1.55s ease-in-out infinite;
-}
-
-@keyframes startup-scan {
-  from { transform: translateX(-110%); }
-  to { transform: translateX(265%); }
-}
-
-.startup-progress__detail {
-  max-width: 72ch;
-  margin: 9px 0 0;
-  color: var(--ink-dim);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.spinner--sm {
-  width: 15px;
-  height: 15px;
-  border-width: 2px;
-  flex: none;
-}
-
-.peer__stage {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  padding: 3px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  color: var(--ink-dim);
-}
-
-.peer__stage--probing,
-.peer__stage--loading {
-  color: var(--amber);
-  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
-}
-
-.peer__stage--ready {
-  color: var(--teal);
-  border-color: color-mix(in srgb, var(--teal) 45%, transparent);
-}
-
-/* API exposure (P6) */
-.api-card {
-  margin-top: 18px;
-  padding: 16px;
-  border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, var(--teal) 40%, var(--line));
-  background: color-mix(in srgb, var(--teal) 7%, transparent);
-}
-
-.api-card__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.api-card__title {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 15px;
-}
-
-.api-card__status {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--teal);
-}
-
-.api-card__dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--teal);
-  box-shadow: 0 0 0 4px rgba(22, 163, 74, 0.18);
-}
-
-.api-card__row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.api-card__url {
-  font-family: var(--font-mono);
-  font-size: 15px;
-  font-weight: 500;
-  color: var(--ink);
-}
-
-.api-card__hint {
-  font-size: 12px;
-  color: var(--ink-faint);
-  line-height: 1.5;
-  margin: 10px 0 0;
-}
-
-/* ---- responsive ---------------------------------------------------------- */
-@media (max-width: 720px) {
-  .hero {
-    grid-template-columns: 1fr;
-  }
-  .tiles {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  /* keep the whole bar on one row on phones: tighten spacing, let the pill
-     shrink and truncate rather than push the buttons off-screen */
-  .topbar {
-    padding: 16px 14px;
-  }
-  .topbar__layout {
-    gap: 9px;
-  }
-  .pill {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .topbar__market-actions {
-    gap: 6px;
-  }
-  .topbar__market-actions .pill {
-    width: 112px;
-    min-width: 112px;
-    flex-basis: 112px;
-    max-width: 112px;
-  }
-  .brand {
-    min-width: 0;
-  }
-}
-
-@media (max-width: 420px) {
-  .tiles {
-    grid-template-columns: 1fr 1fr;
-  }
-  .spine {
-    height: 72px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  * {
-    animation-duration: 0.001ms !important;
-    transition-duration: 0.001ms !important;
-  }
-}
-
-/* ---- engine lifecycle card (P1) ---------------------------------------- */
-.engine-card {
-  margin-top: 14px;
-}
-.engine-card__head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.engine-card__head .card__label {
-  margin: 0;
-  flex: 1;
-}
-.engine-card__btn {
-  padding: 6px 14px;
-}
-.engine-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-dim);
-}
-.engine-state__dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ink-faint);
-}
-.engine-state--running {
-  color: var(--teal);
-}
-.engine-state--running .engine-state__dot {
-  background: var(--teal);
-  box-shadow: 0 0 6px var(--teal);
-}
-.engine-state--starting .engine-state__dot,
-.engine-state--restarting .engine-state__dot {
-  background: var(--amber);
-  animation: pulse 1.2s ease-in-out infinite;
-}
-.engine-state--crashed {
-  color: var(--bad);
-}
-.engine-state--crashed .engine-state__dot {
-  background: var(--bad);
-}
-.engine-meta {
-  margin-top: 8px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-dim);
-}
-.engine-meta--bad {
-  color: var(--bad);
-}
-.engine-log {
-  margin: 10px 0 0;
-  padding: 11px 13px;
-  border-radius: var(--radius-sm);
-  /* a local dark terminal surface, on-brand in both themes (portal pre.out) */
-  background: var(--void);
-  border: 1px solid #1e2a44;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.55;
-  color: #cdd8ee;
-  white-space: pre-wrap;
-  word-break: break-all;
-  max-height: 118px;
-  overflow-y: auto;
-}
-.engine-hint {
-  margin-top: 10px;
-  font-size: 12.5px;
-  color: var(--ink-faint);
-}
-@keyframes pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
-
-/* ---- platform panel (share compute / marketplace console) ---- */
-
-.plat-label {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-top: 18px;
-}
-
-/* "not connected yet" guidance. Lives in the wide settings column, so it is
-   measure-limited and left-aligned — .auth-note alone centres a 12px line
-   across the full column and reads as a stray caption. */
-.plat-guide {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 14px;
-  max-width: 60ch;
-}
-
-.plat-guide .auth-note {
-  text-align: left;
-  font-size: 13px;
-  color: var(--ink-dim);
-  margin: 0;
-}
-
-.plat-balance {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-
-.plat-balance__v {
-  font-family: var(--font-mono);
-  font-size: 32px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink);
-}
-
-.plat-balance__u {
-  color: var(--ink-dim);
-  font-size: 13px;
-}
-
-.plat-balance__email {
-  margin-left: auto;
-  color: var(--ink-dim);
-  font-size: 12px;
-}
-
-.plat-share {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px 14px;
-}
-
-.plat-dot--on {
-  background: var(--teal);
-}
-
-.plat-newkey {
-  border: 1px solid var(--amber);
-  border-radius: 10px;
-  padding: 10px 12px;
-  margin-bottom: 10px;
-}
-
-.plat-newkey__row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.plat-newkey__row .api-card__url {
-  flex: 1;
-  word-break: break-all;
-}
-
-.plat-newkey__warn {
-  margin: 6px 0 0;
-  font-size: 12px;
-  color: var(--amber);
-}
-
-.plat-key__prefix {
-  font-family: var(--font-mono);
-  font-size: 12px;
-}
-
-.plat-key__revoked {
-  font-size: 11px;
-  color: var(--ink-dim);
-}
-
-/* ============================================================================
-   2026-07 UX pass — cluster-first dashboard
-   The cluster card is the product's home: onboarding hero when empty,
-   members + API + try-it when active. Node probe & engine demoted below.
-   ========================================================================= */
-
-/* ---- cluster card -------------------------------------------------------- */
-.cluster-card {
-  margin-bottom: 26px;
-  border-color: var(--line-strong);
-}
-
-.cluster-card--ready {
-  box-shadow: var(--amber-glow);
-}
-
-.cluster-card--empty {
-  padding: clamp(24px, 4vw, 34px);
-  background:
-    radial-gradient(500px 220px at 50% -60px, rgba(37, 99, 235, 0.07), transparent 70%),
-    var(--surface);
-}
-
-/* Sized as a card heading, not a hero: it asks one question above two choices,
-   and 34px display type over two buttons read as a landing page long after the
-   landing copy was cut. */
-.cluster-empty__title {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 20px;
-  letter-spacing: -0.01em;
-  margin: 0 0 20px;
-}
-
-/* One deployment path per row: prose on the left, its actions on the right.
-   Both rows are always present — see ClusterCard for why the unavailable one
-   is disabled-with-a-reason rather than hidden. */
-.deploy-opt {
-  display: flex;
-  align-items: center;
-  /* Required, not cosmetic: .wrow is a flex-basis:100% child, and without wrap
-     it competes for the SAME line — .deploy-opt__text has min-width:0, so it
-     gets squeezed to zero and the paragraph renders as one character per line.
-     That is what a failed download looked like on 2026-08-10 (reported as
-     "the page looks garbled"). .model-opt got this; this row was missed. */
-  flex-wrap: wrap;
-  gap: 24px;
-  padding: 18px 20px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface-2);
-}
-
-.deploy-opt + .deploy-opt {
-  margin-top: 12px;
-}
-
-.deploy-opt__text {
-  flex: 1;
-  min-width: 0;
-}
-
-.deploy-opt__title {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 15.5px;
-  margin: 0 0 6px;
-}
-
-.deploy-opt__body {
-  color: var(--ink-dim);
-  font-size: 13px;
-  line-height: 1.55;
-  margin: 0;
-  max-width: 56ch;
-}
-
-.deploy-opt__actions {
-  display: flex;
-  gap: 10px;
-  flex: none;
-}
-
-.deploy-opt button {
-  flex: none;
-  white-space: nowrap;
-}
-
-/* Narrow: stack, and let the actions span the row rather than crowd the text. */
-@media (max-width: 620px) {
-  .deploy-opt {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 14px;
-  }
-  .deploy-opt__actions {
-    flex-wrap: wrap;
-  }
-}
-
-
-
-
-/* active cluster: head row */
-.cluster-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.cluster-head .card__label {
-  margin-bottom: 0;
-}
-
-.cluster-head__count {
-  color: var(--ink-dim);
-  font-size: 13px;
-}
-
-.cluster-head__manage {
-  margin-left: auto;
-}
-
-/* Badge semantics (one system, two kinds):
-   .role-tag  = WHO a node is (outline, neutral) — e.g. coordinator.
-   .stage-tag = HOW it is doing (dot + tint) — ready/busy/bad/idle. */
-.role-tag {
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 2px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  color: var(--ink-dim);
-  white-space: nowrap;
-}
-
-.stage-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 3px 10px;
-  border-radius: 999px;
-  white-space: nowrap;
-}
-
-.stage-tag__dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.stage-tag--ready {
-  color: var(--live-ink);
-  background: rgba(22, 163, 74, 0.12);
-}
-
-[data-theme="dark"] .stage-tag--ready {
-  color: var(--live-2);
-}
-
-.stage-tag--busy {
-  color: var(--electric-ink);
-  background: rgba(37, 99, 235, 0.1);
-}
-
-[data-theme="dark"] .stage-tag--busy {
-  color: var(--electric-2);
-}
-
-.stage-tag--bad {
-  color: var(--bad);
-  background: rgba(220, 38, 38, 0.1);
-}
-
-.stage-tag--idle {
-  color: var(--ink-dim);
-  background: var(--surface-2);
-}
-
-/* peers grid */
-.cluster-peers {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 10px;
-  margin-top: 16px;
-}
-
-.cpeer {
-  display: flex;
-  align-items: center;
-  gap: 8px 9px;
-  flex-wrap: wrap; /* long host + role tag + layer range: wrap, don't truncate */
-  padding: 10px 13px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  min-width: 0;
-}
-
-.cpeer__dot {
-  width: 8px;
-  height: 8px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--ink-faint);
-}
-
-.cpeer__dot--ready { background: var(--live); box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.18); }
-.cpeer__dot--loading, .cpeer__dot--probing, .cpeer__dot--assigned { background: var(--electric); }
-.cpeer__dot--error { background: var(--bad); }
-
-.cpeer__host {
-  font-weight: 600;
-  font-size: 13.5px;
-  white-space: nowrap;
-}
-
-.cpeer__you { color: var(--electric); font-weight: 500; }
-
-.cpeer__meta {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--ink-dim);
-  white-space: nowrap;
-}
-
-/* API address row */
-.cluster-api {
-  margin-top: 16px;
-  padding: 14px 16px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-}
-
-.cluster-api__label {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-family: var(--font-display);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-faint);
-  margin-bottom: 8px;
-}
-
-.cluster-api__row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.cluster-api__url {
-  font-family: var(--font-mono);
-  font-size: 14.5px;
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-
-.cluster-api__hint {
-  margin: 8px 0 0;
-  font-size: 12.5px;
-  color: var(--ink-dim);
-}
-
-/* ---- try-it (one-shot chat) ---------------------------------------------- */
-.tryit {
-  margin-top: 16px;
-  border-top: 1px dashed var(--line-strong);
-  padding-top: 14px;
-}
-
-.tryit__head {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.tryit__title {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.tryit__hint {
-  font-size: 12px;
-  color: var(--ink-faint);
-}
-
-.tryit__exchange {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.tryit__q,
-.tryit__a {
-  max-width: 85%;
-  padding: 9px 13px;
-  border-radius: 12px;
-  font-size: 14px;
-  line-height: 1.55;
-}
-
-.tryit__q {
-  align-self: flex-end;
-  background: var(--electric);
-  color: #fff;
-  border-bottom-right-radius: 4px;
-}
-
-.tryit__a {
-  align-self: flex-start;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-bottom-left-radius: 4px;
-  white-space: pre-wrap;
-}
-
-.tryit__sim {
-  color: var(--ink-faint);
-  font-size: 12px;
-}
-
-.tryit__row {
-  display: flex;
-  gap: 10px;
-}
-
-.tryit__input {
-  flex: 1;
-  min-width: 0;
-  font-family: var(--font-body);
-  font-size: 14px;
-  padding: 10px 14px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-  color: var(--ink);
-}
-
-.tryit__input:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 1px;
-}
-
-.tryit__send {
-  white-space: nowrap;
-}
-
-/* ---- demoted node section ------------------------------------------------- */
-.node-section__head {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  margin: 4px 0 14px;
-}
-
-.node-section__host {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 18px;
-  letter-spacing: -0.01em;
-}
-
-/* ---- engine as collapsed diagnostics -------------------------------------- */
-.engine-details {
-  margin-top: 18px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-}
-
-.engine-details__summary {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 13px 18px;
-  cursor: pointer;
-  list-style: none;
-  user-select: none;
-}
-
-.engine-details__summary::-webkit-details-marker {
-  display: none;
-}
-
-.engine-details__summary::before {
-  content: "▸";
-  color: var(--ink-faint);
-  font-size: 12px;
-  transition: transform 0.15s;
-}
-
-.engine-details[open] .engine-details__summary::before {
-  transform: rotate(90deg);
-}
-
-.engine-details__label {
-  font-family: var(--font-display);
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--ink-dim);
-}
-
-.engine-details__body {
-  padding: 4px 18px 16px;
-}
-
-.cta-row--foot {
-  margin-top: 18px;
-  justify-content: flex-end;
-}
-
-/* ---- 2026-07 UX pass, round 2 --------------------------------------------- */
-
-/* cluster card: join code while the roster is open + start button */
-.cluster-code {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 14px;
-  padding: 12px 16px;
-  border: 1.5px dashed var(--electric);
-  border-radius: var(--radius-sm);
-  background: rgba(37, 99, 235, 0.06);
-}
-
-.cluster-code__label {
-  font-size: 13px;
-  color: var(--ink-dim);
-}
-
-.cluster-code__code {
-  font-family: var(--font-mono);
-  font-size: 26px;
-  font-weight: 600;
-  letter-spacing: 0.22em;
-  color: var(--electric);
-}
-
-.cluster-hint {
-  margin: 12px 0 0;
-  font-size: 13px;
-  color: var(--ink-dim);
-}
-
-.cluster-start {
-  margin-top: 14px;
-}
-
-.cluster-start-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.cluster-start-actions--modal {
-  margin-top: 4px;
-}
-
-.cluster-start-actions .cluster-start {
-  min-height: 46px;
-  margin-top: 0;
-}
-
-/* GPU-only shows accelerator + VRAM. Hybrid adds its separate host-memory pool;
-   architecture alone does not decide the card shape. */
-.node-strip {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-  align-items: start;
-  gap: 12px clamp(14px, 3vw, 30px);
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--line);
-}
-
-.nstat {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.nstat__k {
-  font-size: 11.5px;
-  color: var(--ink-faint);
-}
-
-.nstat__v {
-  font-family: var(--font-mono);
-  font-size: 16px;
-  font-weight: 600;
-}
-
-.nstat__v .unit {
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--ink-faint);
-  margin-left: 2px;
-}
-
-.nstat--gpu .nstat__v {
-  font-family: var(--font-display);
-  letter-spacing: -0.01em;
-}
-
-.nstat--cpu .nstat__v {
-  overflow: hidden;
-  font-family: var(--font-display);
-  font-size: 14px;
-  line-height: 1.35;
-  letter-spacing: -0.01em;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.nstat__sub {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--ink-faint);
-}
-
-.nstat--bar {
-  min-width: 150px;
-}
-
-.track--mini {
-  height: 6px;
-  margin-top: 5px;
-}
-
-/* capacity guidance under the strip */
-.capacity {
-  padding-top: 0;
-}
-
-.capacity__text {
-  margin: 10px 0 0;
-  font-size: 13.5px;
-  line-height: 1.6;
-  color: var(--ink-dim);
-}
-
-/* Two aligned physical pools, not little nested cards and never one invented
-   VRAM+RAM total. The labels stay quiet; the independently comparable numbers
-   carry the hierarchy. */
-.capacity__resources {
-  border-top: 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.capacity__resource {
-  display: grid;
-  grid-template-columns: minmax(88px, 112px) minmax(0, 1fr);
-  grid-template-rows: auto auto;
-  gap: 8px 14px;
-  align-items: stretch;
-  padding: 12px 0;
-}
-
-.capacity__resource + .capacity__resource {
-  border-top: 1px solid var(--line);
-}
-
-.capacity__resource-kind {
-  grid-row: 1 / span 2;
-  display: flex;
-  align-items: center;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.capacity__resource-stats {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(96px, 1fr));
-  gap: 12px;
-}
-
-.capacity__resource-stat {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  font-size: 11px;
-  color: var(--ink-faint);
-}
-
-.capacity__resource-stat strong {
-  font-family: var(--font-mono);
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.capacity__resource-stat strong.capacity__gap {
-  color: #b45309;
-}
-
-[data-theme="dark"] .capacity__resource-stat strong.capacity__gap {
-  color: var(--spark-2);
-}
-
-.capacity__spine {
-  grid-column: 2;
-  height: 52px;
-  margin: 0;
-}
-
-@media (max-width: 520px) {
-  .capacity__resource {
-    grid-template-columns: minmax(48px, 58px) minmax(0, 1fr);
-    gap: 8px 10px;
-  }
-
-  .capacity__resource-stats {
-    gap: 8px;
-  }
-}
-
-/* The one line under the layer bar: fits, or it doesn't. Green/amber rather
-   than green/red — "too big for this machine" is a fact about the pairing of
-   model and hardware, not a failure, and the cluster path right below it is
-   the answer. */
-.capacity__verdict {
-  margin: 9px 0 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--live-ink);
-}
-
-.capacity__verdict--no { color: #b45309; }
-
-[data-theme="dark"] .capacity__verdict { color: var(--live-2); }
-[data-theme="dark"] .capacity__verdict--no { color: var(--spark-2); }
-
-.capacity__gap {
-  color: #b45309;
-  font-weight: 600;
-}
-
-[data-theme="dark"] .capacity__gap {
-  color: var(--spark-2);
-}
-
-.capacity__ok {
-  color: var(--live-ink);
-  font-weight: 600;
-}
-
-[data-theme="dark"] .capacity__ok {
-  color: var(--live-2);
-}
-
-/* ---- 2026-07 UX pass, round 3 --------------------------------------------- */
-
-/* real measured throughput under the try-it answer */
-.tryit__stats {
-  align-self: flex-start;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--ink-faint);
-  margin-top: 2px;
-}
-
-/* cluster failure guidance */
-.cluster-hint--bad {
-  color: var(--bad);
-  font-weight: 500;
-}
-
-/* Setting vs reality disagree. Not an error — the cluster is running fine, it
-   is just running something else — so it warns in the spark accent, not --bad. */
-.cluster-hint--warn {
-  color: var(--ink);
-}
-
-/* What the cluster is actually serving. Read-only by construction: the model is
-   fixed when the coordinator loads it, so a control here would be a lie. */
-.cluster-model {
-  position: relative; /* anchor for the model picker popover */
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-}
-
-.cluster-model__label {
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-faint);
-}
-
-.cluster-model__name {
-  font-family: var(--font-display);
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.cluster-model__quant {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--ink-dim);
-  border: 1px solid var(--line-strong);
-  border-radius: 5px;
-  padding: 1px 6px;
-}
-
-/* Same row, empty state: this one is the SETTING, not a running fact, so it is
-   editable (the link) and sits flush above the two deploy options it governs. */
-/* The model row and the context row are one pair: the model, its precision and
-   its window all describe the same thing. The 16px that separates the pair from
-   the deploy options below therefore belongs to the LAST of the two — leaving it
-   on --pick put the gap in the middle of the pair and left the context row
-   sitting on top of "run on this machine only". */
-.cluster-model--pick {
-  margin-top: 4px;
-  margin-bottom: 0;
-}
-
-.cluster-model__change {
-  margin-left: auto;
-}
-
-/* Paired: the Change link's place is taken by the reason a pick would be
-   ignored (a cluster is rebuilt around one model), in the same muted voice as
-   the precision chip so it reads as a fact, not a control. */
-.cluster-model__paired {
-  margin-left: auto;
-  font-size: 11.5px;
-  color: var(--ink-dim);
-}
-
-/* The checkbox and the Change link BOTH take an auto margin, so the free space
-   splits evenly and the checkbox lands between the model name and the link
-   rather than crowding the link. (It was adjacent to Change for one revision;
-   that read as the two belonging together, which they do not — one is a
-   setting, the other is a navigation affordance.) */
-/* ---- context window row ---------------------------------------------------
-   Its own row under the model (2026-09-02, docs/ctx-tiers-2026-09.md), not a
-   knob at the end of the model line. It replaced a "1M" checkbox: the window is
-   now a three-way choice and pre-paid VRAM, so it needs to show which value is
-   live rather than only whether "long" is on.
-
-   Segmented control rather than a dropdown: three options that a user compares
-   against the capacity card next to them should all be visible at once. */
-.cluster-model--ctx {
-  margin-top: 6px;
-  margin-bottom: 16px;
-  gap: 8px;
-}
-
-.ctxtier {
-  /* Anchors the visually-hidden radio below. Without it the radio resolves to
-     .cluster-model (position: relative), so all three stack in one corner of
-     the row and the focus ring lands nowhere near the pill it belongs to. */
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 10px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 13px;
-  color: var(--ink-dim);
-  cursor: pointer;
-  user-select: none;
-}
-
-/* The radio itself is the accessibility anchor and the keyboard target; the
-   pill is the visible affordance. Hidden with clip rather than display:none so
-   focus and arrow-key group navigation keep working. */
-.ctxtier input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  clip-path: inset(50%);
-}
-
-.ctxtier:hover {
-  border-color: var(--accent);
-}
-
-.ctxtier.is-on {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.ctxtier:focus-within {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-/* ---- model picker popover -------------------------------------------------
-   Anchored under whatever displays the current model (the chat header chip, the
-   cluster card's model row), so the choice is made where the fact is shown. */
-.modelpick {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 40;
-  width: min(420px, calc(100vw - 48px));
-  padding: 8px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow);
-}
-
-.modelpick__list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: 320px;
-  overflow-y: auto;
-}
-
-.modelpick__nav {
-  display: grid;
-  grid-template-columns: minmax(72px, auto) 1fr minmax(72px, auto);
-  align-items: center;
-  min-height: 34px;
-  margin-bottom: 5px;
-  padding: 0 3px 5px;
-  border-bottom: 1px solid var(--line);
-}
-
-.modelpick__nav-title {
-  grid-column: 2;
-  justify-self: center;
-  font-family: var(--font-display);
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--ink);
-}
-
-.modelpick__back {
-  grid-column: 1;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 7px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: none;
-  color: var(--ink-dim);
-  cursor: pointer;
-  font: inherit;
-  font-size: 11.5px;
-}
-
-.modelpick__back:hover,
-.modelpick__back:focus-visible {
-  background: var(--surface-2);
-  color: var(--ink);
-}
-
-.modelpick__item {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 2px 10px;
-  width: 100%;
-  padding: 8px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: none;
-  cursor: pointer;
-  text-align: left;
-  font: inherit;
-}
-
-.modelpick__item:hover,
-.modelpick__item:focus-visible {
-  background: var(--surface-2);
-}
-
-.modelpick__item.is-on {
-  border-color: var(--line-strong);
-  background: var(--surface-2);
-}
-/* The chosen MODEL row reads as chosen from across the room (2026-09-07,
-   owner's call: the grey tint above was easy to miss, and the precision
-   dropdown below the list belongs to exactly this row). Family rows keep the
-   quiet style: theirs only says "the current model lives here". */
-.modelpick__item.is-on:not(.modelpick__family) {
-  border-color: var(--amber);
-  background: color-mix(in srgb, var(--amber) 12%, var(--surface));
-  box-shadow: inset 3px 0 0 var(--amber);
-}
-.modelpick__item.is-on:not(.modelpick__family) .modelpick__name {
-  color: var(--amber);
-  font-weight: 700;
-}
-
-.modelpick__family {
-  position: relative;
-  grid-template-columns: minmax(0, 1fr) auto 14px;
-  align-items: center;
-  min-height: 48px;
-}
-
-.modelpick__family-meta {
-  max-width: 160px;
-  overflow: hidden;
-  color: var(--ink-dim);
-  font-size: 11.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.modelpick__chevron {
-  color: var(--ink-dim);
-  font-size: 20px;
-  font-weight: 300;
-  line-height: 1;
-  text-align: right;
-}
-
-.modelpick__name {
-  font-family: var(--font-display);
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.modelpick__params {
-  font-size: 11.5px;
-  color: var(--ink-dim);
-}
-
-/* Second line of a row: size · fit verdict · usage. One flex line spanning both
-   columns, so adding a chip never pushes the name around. */
-.modelpick__meta {
-  grid-column: 1 / -1;
-  grid-row: 2;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-}
-
-/* The advisor's verdict, same three states as the capability table. */
-.modelpick__fit {
-  font-size: 10.5px;
-  line-height: 1.6;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-}
-/* Same two colours the capability table uses, with the same fallbacks —
-   --ok/--warn are not declared as theme tokens, only used with a default. */
-.modelpick__fit.is-fast {
-  color: var(--ok, #30a46c);
-  border-color: color-mix(in srgb, var(--ok, #30a46c) 35%, transparent);
-}
-.modelpick__fit.is-slow {
-  color: var(--warn, #f5a524);
-  border-color: color-mix(in srgb, var(--warn, #f5a524) 35%, transparent);
-}
-.modelpick__fit.is-no {
-  color: var(--ink-dim);
-  border-color: var(--line);
-}
-
-.modelpick__usage {
-  font-size: 10.5px;
-  color: var(--ink-dim);
-  font-variant-numeric: tabular-nums;
-}
-
-/* Present only when the order really came from usage data (see ModelPicker). */
-.modelpick__ranked {
-  margin: 0 0 6px;
-  padding: 0 10px;
-  font-size: 11px;
-  color: var(--ink-dim);
-}
-
-.modelpick__quant {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-}
-
-.modelpick__quant-label {
-  font-size: 12px;
-  color: var(--ink-dim);
-}
-
-.modelpick__actions--families {
-  justify-content: flex-end;
-}
-
-/* Open model intake (v2 WS-D1): the "any GGUF" section under the curated list. */
-.modelpick__open {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.modelpick__open-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-dim);
-}
-
-.modelpick__open-cur {
-  max-width: 55%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 400;
-  font-size: 11.5px;
-  color: var(--ink);
-}
-
-.modelpick__open-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.modelpick__hf {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.modelpick__hf .field__input {
-  width: 100%;
-}
-
-.modelpick__hf-err {
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--bad, #c0392b);
-}
-
-.modelpick__open-hint {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--ink-dim);
-}
-
-/* Local llama.cpp engine card: the coordinator's startup sentences, verbatim. */
-.local-verdict,
-.local-manifest {
-  word-break: break-word;
-}
-
-/* The confirmation replaces the list rather than stacking a second surface on
-   top of it: what is being asked ("restart everything?") deserves the whole
-   popover, and a dialog over a dialog is where mis-clicks live. */
-.modelpick__confirm {
-  padding: 6px 8px 4px;
-}
-
-.modelpick__confirm-title {
-  margin: 0 0 6px;
-  font-family: var(--font-display);
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.modelpick__confirm-body {
-  margin: 0 0 12px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--ink-dim);
-}
-
-.modelpick__actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-/* natural marketplace entry once the cluster is serving */
-.cluster-share {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-  text-align: right;
-}
-
-/* cluster activity row (engine /idletoken/v1/stats) */
-.activity {
-  display: flex;
-  gap: 8px clamp(12px, 2vw, 22px);
-  flex-wrap: wrap;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--line);
-  font-size: 12.5px;
-  color: var(--ink-dim);
-}
-
-.activity__item {
-  /* Counters grow forever. Keep each value and its unit together; App.tsx
-     compacts large values and exposes the exact number in a tooltip. */
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.activity__item b {
-  font-family: var(--font-mono);
-  font-weight: 600;
-  color: var(--ink);
-}
-
-/* ============================================================================
-   2026-07 IA pass — sidebar app shell
-   Places (cluster / chat / market / settings) live in a left rail; the topbar
-   keeps identity + status + account. Wide windows get a two-column cluster
-   dashboard instead of wasted margins.
-   ========================================================================= */
-
-.app__body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-}
-
-.sidebar {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 14px 10px;
-  border-right: 1px solid var(--line);
-  flex: none;
-  width: 176px;
-}
-
-.sidebar__item {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 9px 12px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink-dim);
-  font-family: var(--font-body);
-  font-size: 13.5px;
-  font-weight: 500;
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.15s, color 0.15s;
-}
-
-.sidebar__item:hover {
-  background: var(--surface-2);
-  color: var(--ink);
-}
-
-.sidebar__item.is-on {
-  background: rgba(37, 99, 235, 0.1);
-  color: var(--electric-ink);
-}
-
-[data-theme="dark"] .sidebar__item.is-on {
-  color: var(--electric-2);
-}
-
-.sidebar__icon {
-  width: 19px;
-  height: 19px;
-  flex: none;
-}
-
-.sidebar__item:focus-visible {
-  outline: 2px solid var(--amber);
-  outline-offset: 2px;
-}
-
-.app__content {
-  flex: 1;
-  min-width: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-}
-
-/* Narrow windows: icon-only rail keeps the places one tap away. */
-@media (max-width: 700px) {
-  .sidebar {
-    width: 58px;
-    padding: 14px 8px;
-  }
-  .sidebar__label {
-    display: none;
-  }
-  .sidebar__item {
-    justify-content: center;
-    padding: 10px 0;
-  }
-}
-
-/* account menu (top-right, by convention) */
-.acct {
-  position: relative;
-}
-
-.acct__btn {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-body);
-}
-
-.acct__menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  min-width: 160px;
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow);
-  padding: 5px;
-  z-index: 40;
-}
-
-.acct__item {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 8px 12px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ink);
-  font-size: 13.5px;
-  cursor: pointer;
-}
-
-.acct__item:hover {
-  background: var(--surface-2);
-}
-
-/* wide dashboards: content may stretch further than the old single column */
-.main--wide {
-  max-width: 1280px;
-}
-
-.dash-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 22px;
-  align-items: start;
-}
-
-@media (min-width: 1180px) {
-  .dash-grid {
-    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  }
-  .dash-grid .cluster-card {
-    margin-bottom: 0;
-  }
-}
-
-/* cluster card: quick chat box that LEADS to the chat view */
-.cluster-chatlaunch {
-  margin-top: 16px;
-  border-top: 1px dashed var(--line-strong);
-  padding-top: 14px;
-}
-
-/* capacity, collapsed once the cluster is ready */
-.capacity__text--compact {
-  margin: 12px 0 0;
-  font-size: 13px;
-  color: var(--ink-dim);
-}
-
-/* ---- chat view ------------------------------------------------------------ */
 .chat {
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 0;
   padding-bottom: 24px;
-  max-width: 860px; /* conventional readable thread column, not full width */
+  max-width: 860px;
 }
 
-/* Navigation hides Chat without unmounting it: live native event listeners
-   must keep receiving tokens while Cluster or Settings is on screen. Keep this
-   explicit even though browsers normally map the hidden attribute to none —
-   .chat's author-level display:flex must never win that cascade. */
 .chat[hidden] {
   display: none !important;
 }
 
-/* With the conversation sidebar the page owns the full width; the thread keeps
-   its readable measure inside .chat__main instead. */
 .chat--withbar {
   flex-direction: row;
   max-width: none;
@@ -3771,14 +193,8 @@ textarea {
   gap: 0;
 }
 
-/* The thread fills the space left of the sidebar and CENTERS its readable
-   measure in it. It used to be `max-width: 860px` with no centering, so on a
-   maximised window the conversation hugged the sidebar with a few hundred
-   pixels of dead space to its right — the layout looked broken rather than
-   deliberate. Every mainstream chat client centers the column; the measure is
-   for readability, the centering is what makes it read as a choice. */
 .chat__main {
-  position: relative; /* anchor for the jump-to-latest pill */
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -3786,9 +202,6 @@ textarea {
   min-height: 0;
 }
 
-/* Jump back to the live end. Floats just above the composer, centred on the
-   thread — out of the text, but in the path your eye already takes between
-   reading and typing. */
 .tolatest {
   position: absolute;
   left: 50%;
@@ -3814,8 +227,6 @@ textarea {
   border-color: var(--ink-faint);
 }
 
-/* While a reply is streaming this is not "go to the end", it is "catch up with
-   something that is still moving" — worth the accent. */
 .tolatest--live {
   color: var(--electric-ink);
   border-color: var(--electric);
@@ -3825,14 +236,8 @@ textarea {
   color: var(--ink);
 }
 
-/* ---- which model is answering -------------------------------------------- */
-/* Sits above the scroller, on the thread's measure so it reads as the heading
-   of the conversation rather than a floating badge. Deliberately quiet: it is
-   a standing fact, not a control — the only interactive thing is the link out
-   to the picker in Settings, because the model cannot be changed from here
-   (the coordinator fixes it when it loads). */
 .chat__head {
-  position: relative; /* anchor for the model picker popover */
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -3877,8 +282,6 @@ textarea {
   min-width: 0;
 }
 
-/* Same chip, now the picker's trigger. Reads as text until you approach it —
-   the model is a standing fact first and a control second. */
 .modelchip--btn {
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
@@ -3931,9 +334,6 @@ textarea {
   padding: 1px 6px;
 }
 
-/* Confirmed by the coordinator (as opposed to "this is merely what I picked"):
-   a dot before the label, the same vocabulary the cluster card's stage tags
-   use for "running". */
 .modelchip--live .modelchip__label::before {
   content: "";
   display: inline-block;
@@ -3944,12 +344,6 @@ textarea {
   background: var(--live);
 }
 
-/* Running something other than the local setting. Not an error — the cluster is
-   serving fine, it is just serving something else — so only the label changes
-   colour (amber — the warning tier, now that liveness is green) and the
-   tooltip carries the explanation. Recolouring the model NAME was the first
-   attempt: amber body text on the light theme is unreadable, and it made the
-   one thing this row exists to state the hardest thing to read. */
 .modelchip--warn .modelchip__label {
   color: #b45309;
 }
@@ -3958,17 +352,9 @@ textarea {
   color: var(--spark-2);
 }
 
-/* The scroller spans the full width so the scrollbar sits at the window edge
-   (again the convention); the measure is applied to the thread inside it. */
 .chat__thread {
   width: 100%;
-  /* Grows with the window instead of sitting at a fixed 820px. A fixed measure
-     is what mainstream clients use (ChatGPT ~768, Claude ~740), and it is right
-     on a laptop — but on a 2560px display it left the text as a narrow ribbon
-     with ~700px of dead space each side, which reads as a layout that failed to
-     expand rather than a deliberate measure. The clamp keeps the lower bound
-     readable, tracks the window in the middle, and stops at 1080px so a line
-     never gets long enough to lose the reader on the way back to the left. */
+
   max-width: min(100%, clamp(720px, 60vw, 1080px));
   margin: 0 auto;
   display: flex;
@@ -3976,21 +362,13 @@ textarea {
   gap: 22px;
 }
 
-/* ---- conversation sidebar ------------------------------------------------- */
 .chatbar {
   flex: 0 0 232px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-height: 0;
-  /* MEASURED BUG (2026-08-11): without this the sidebar rendered 511px wide
-     against a declared 232px. A flex item's automatic minimum size is its
-     MIN-CONTENT width, and the min-content of a `white-space: nowrap` title is
-     the whole string — so one long question (CJK has no spaces to break on)
-     pushed the whole column open and stole the width from the thread. The
-     ellipsis on .chatbar__pick never got a chance: the parent had already
-     grown to fit, so there was nothing left to overflow. `flex-shrink: 0`
-     does not help — min-width:auto is a floor, not a preference. */
+
   min-width: 0;
   padding-right: 18px;
   border-right: 1px solid var(--line);
@@ -4005,7 +383,7 @@ textarea {
 .chatbar__list {
   flex: 1;
   min-height: 0;
-  min-width: 0;      /* same floor, one level down */
+  min-width: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -4021,15 +399,13 @@ textarea {
 .chatbar__item {
   display: flex;
   align-items: center;
-  min-width: 0;      /* ...and one more: every ancestor of the clipped text needs it */
+  min-width: 0;
   border-radius: var(--radius-sm);
 }
 
 .chatbar__item:hover { background: var(--surface-2); }
 .chatbar__item.is-on { background: color-mix(in srgb, var(--amber) 10%, transparent); }
 
-/* The title is the whole hit area; it must truncate rather than push the
-   delete button out of the row. */
 .chatbar__pick {
   flex: 1;
   min-width: 0;
@@ -4046,8 +422,6 @@ textarea {
   padding: 9px 4px 9px 10px;
 }
 
-/* Truncation lives on the title, not the button: the generating dot is a
-   sibling and must stay visible however long the title is. */
 .chatbar__title {
   min-width: 0;
   overflow: hidden;
@@ -4055,38 +429,21 @@ textarea {
   white-space: nowrap;
 }
 
-/* A reply is streaming into this conversation while you read another one. */
 .chatbar__live {
   flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--amber);
-  animation: chatbar-live 1.4s ease-in-out infinite;
 }
 
-/* Queued, not generating: the turn is out and the cluster has not started on
-   it. Still and hollow, because the pulse means "tokens are arriving" and
-   nothing is arriving yet — the same honesty rule as the bubble, which shows a
-   sentence instead of a typing ellipsis in this state. */
 .chatbar__live--queued {
-  animation: none;
   background: transparent;
   box-shadow: inset 0 0 0 1.5px var(--ink-faint);
 }
 
-/* Both reduce-motion paths (the media query and [data-reduce-motion]) already
-   collapse every animation globally, and this one resolves to opacity 1 when
-   they do — the dot stays visible, only the pulse goes. */
-@keyframes chatbar-live {
-  0%, 100% { opacity: 1; }
-  50%      { opacity: 0.25; }
-}
-
 .chatbar__item.is-on .chatbar__pick { font-weight: 600; }
 
-/* Only on hover/selection: a row of permanent ✕ buttons reads as clutter and
-   invites mis-clicks on a list you scan constantly. */
 .chatbar__del {
   opacity: 0;
   background: none;
@@ -4102,7 +459,7 @@ textarea {
 .chatbar__del:hover { color: var(--bad); }
 
 @media (max-width: 820px) {
-  /* Too narrow for two columns — the thread wins. */
+
   .chat--withbar { flex-direction: column; }
   .chatbar {
     flex: none;
@@ -4114,10 +471,6 @@ textarea {
   .chatbar__item { flex: 0 0 auto; }
 }
 
-/* ---- reasoning block ------------------------------------------------------
-   Reasoning models emit <think>…</think> and the engine passes it through
-   verbatim. Rendering it raw is what made replies look mangled; it is folded
-   away by default because it is the model's scratchpad, not its answer. */
 .think {
   margin-bottom: 8px;
   border-left: 2px solid var(--line-strong);
@@ -4149,9 +502,18 @@ textarea {
 }
 
 .chat-msg__text { white-space: pre-wrap; }
+
+.chat-msg__bubble,
+.think__body,
+.chatbar__title,
+.composer__input {
+  --font-body: var(--font-content);
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-display: "Space Grotesk", var(--font-content);
+  font-family: var(--font-content);
+}
 .chat-msg__dots { color: var(--ink-faint); }
-/* "Reading your prompt… 128/512" — the prefill phase, which on a LAN cluster
-   lasts minutes. Quiet, but present, so the bubble is never simply blank. */
+
 .chat-msg__phase {
   display: block;
   color: var(--ink-faint);
@@ -4164,47 +526,30 @@ textarea {
   min-height: 0;
   overflow-y: auto;
   padding: 12px 18px 8px;
-  /* Fade the last few pixels instead of slicing a line of text in half at the
-     composer's edge. The hard cut read as a rendering glitch — a half-height
-     row of code with its top sheared off — where the fade reads as "there is
-     more below". Every mainstream client does this. */
+
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
           mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
 }
 
-/* Avatar gutter + content, both roles left-aligned. The old layout was bubble
-   ping-pong (user right, assistant left, both boxed): fine for a messaging app,
-   wrong for one where the assistant's turn is a document — long answers with
-   paragraphs, code and reasoning read badly inside a 78%-wide chat bubble. */
+.chat__scroll.is-streaming {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
 .chat-msg {
   display: flex;
   gap: 14px;
   align-items: flex-start;
 }
 
-/* The user's turn sits on the RIGHT, the assistant's on the left — the
-   two-sided arrangement every messenger and ChatGPT/Gemini use, and the one
-   that makes "who said this" readable at a glance while scrolling past. (Both
-   turns were left-aligned before, which is Claude's layout; it reads fine when
-   you are looking at one message and badly when you are scanning a long
-   thread.) row-reverse also puts the avatar on the outside edge, where it
-   belongs, without a second DOM order. */
 .chat-msg--user {
   flex-direction: row-reverse;
 }
 
-/* Right-align everything inside the user's column: the name label and the
-   bubble, which is shrink-wrapped and would otherwise hug the left. */
 .chat-msg--user .chat-msg__body { display: flex; flex-direction: column; align-items: flex-end; }
 .chat-msg--user .chat-msg__who { text-align: right; }
 .chat-msg--user .chat-msg__stats { text-align: right; }
 
-/* 40px, not the 30px it started at, and the mark takes 30 of those 40 instead
-   of 17 of 30. The icon is a whole little scene — three nodes, the links, and
-   the token they converge into — so at a 17px glyph the nodes were about a
-   pixel each and the whole thing read as a smudge. Both numbers had to move:
-   enlarging the circle alone leaves the same unreadable mark floating in more
-   white, and enlarging the mark alone crowds it against the border. */
 .chat-avatar {
   flex: none;
   width: 40px;
@@ -4223,20 +568,17 @@ textarea {
   background-color: var(--surface);
 }
 
-/* The signed-in person: initials on the account's colour. Same derivation as
-   the web portal (see src/Avatar.tsx) so one account has one face. */
 .chat-avatar--person {
   display: flex;
   align-items: center;
   justify-content: center;
   color: #fff;
-  font-size: 14px; /* tracks the 40px circle — initials keep their proportion */
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: 0.2px;
   border: 0;
 }
 
-/* A neutral person glyph, inlined so it inherits nothing and never 404s. */
 .chat-avatar--user {
   background-image: url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2'/%3E%3Ccircle cx='12' cy='7' r='4'/%3E%3C/svg%3E");
 }
@@ -4259,23 +601,16 @@ textarea {
   overflow-wrap: anywhere;
 }
 
-/* pre-wrap belongs to the paths that render raw text — the user's own message
-   and the reasoning block. It must NOT apply to the markdown tree, where it
-   would turn the newlines *between* block elements into visible blank lines. */
 .chat-msg--user .chat-msg__bubble,
 .chat-msg__text,
 .think__body { white-space: pre-wrap; }
 
-/* The user's turn keeps a light surface so the turn boundary is obvious at a
-   glance; the assistant's is plain text on the page, which is what lets a long
-   answer use the full measure. */
 .chat-msg--user .chat-msg__bubble {
   background: var(--surface-2);
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 9px 13px;
-  /* Shrink-wrap: a five-word question in a full-measure box reads like an empty
-     text field, not like something someone said. */
+
   width: fit-content;
   max-width: 100%;
 }
@@ -4287,16 +622,11 @@ textarea {
   margin-top: 7px;
 }
 
-/* Per-message actions (copy / regenerate). Revealed on hover so a long thread
-   does not read as a wall of buttons, but ALWAYS shown on the last turn — that
-   is where regenerate lives, and an affordance that only appears if you happen
-   to mouse over it is one most people never find. focus-within keeps them
-   reachable by keyboard, where there is no hover to reveal them. */
 .chat-msg__actions {
   display: flex;
   gap: 2px;
   margin-top: 5px;
-  margin-left: -6px;   /* the first button's padding, so its label aligns with the text above */
+  margin-left: -6px;
   opacity: 0;
   transition: opacity 0.12s ease;
 }
@@ -4328,11 +658,9 @@ textarea {
   background: var(--surface-2);
 }
 
-/* Composer: one rounded field that grows with the text, with the send button
-   inside it. The old row was a single-line <input> next to a button, so a
-   pasted paragraph became an unreadable one-line scroll. */
 .chat__composer {
   padding: 10px 18px 4px;
+  container-type: inline-size;
 }
 
 .composer {
@@ -4362,15 +690,53 @@ textarea {
   resize: none;
   outline: none;
   color: var(--ink);
-  font-family: inherit;
   font-size: 15px;
   line-height: 1.55;
   padding: 6px 0;
-  max-height: 200px;      /* ~8 lines, then it scrolls instead of eating the thread */
+  max-height: 200px;
   overflow-y: auto;
 }
 
 .composer__input::placeholder { color: var(--ink-faint); }
+
+.composer__effort {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 32px;
+  margin: 1px 0;
+  padding: 0 8px 0 11px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  color: var(--ink-dim);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.composer__effort strong { font-weight: 600; color: var(--ink); }
+.composer__effort[data-explicit="true"] {
+  background: color-mix(in srgb, var(--electric) 10%, transparent);
+}
+.composer__effort[data-explicit="true"] strong { color: var(--electric); }
+.composer__effort:focus-within { outline: 2px solid var(--electric); outline-offset: 2px; }
+.composer__effort:hover { box-shadow: inset 0 0 0 1px var(--line); }
+.composer__effort:has(select:disabled) { opacity: .65; }
+
+.composer__effort select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.composer__effort select:disabled { cursor: default; }
+@container (max-width: 440px) {
+  .composer__effort span { display: none; }
+  .composer__effort { padding-inline: 8px 5px; gap: 2px; }
+}
 
 .composer__btn {
   flex: none;
@@ -4393,9 +759,6 @@ textarea {
 
 .composer__btn--stop { background: var(--ink); }
 
-/* "Images" chip in the model list. Quiet by construction: it marks a
-   capability, it is not a recommendation, and it sits next to the fit chip
-   which is the louder signal on that row. */
 .modelpick__vision {
   font-size: 11px;
   line-height: 1;
@@ -4406,8 +769,6 @@ textarea {
   white-space: nowrap;
 }
 
-/* Attach is a secondary action next to Send: same size and alignment, but
-   outlined rather than filled, so the primary action stays the loud one. */
 .composer__btn--attach {
   background: transparent;
   color: var(--ink-faint);
@@ -4419,23 +780,56 @@ textarea {
   border-color: var(--ink-faint);
 }
 
-/* Staged pictures sit above the box (the box grows with its text; thumbnails
-   inside would fight it for height).
-   Same width and centring as `.composer` — without them this row spans the full
-   window while the box is a centred 820px column, so the thumbnails drifted to
-   the far left edge, nowhere near the input they belong to. Any change to the
-   composer's max-width has to come here too. */
 .composer__attachments {
   width: 100%;
   max-width: 820px;
   margin: 0 auto 8px;
-  /* Line the first thumbnail up with the box's text, not its border. */
+
   padding-left: 14px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  max-height: 140px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
+
+.composer__file, .chat-msg__file {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.composer__file {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 9px 8px 11px;
+  background: var(--surface-2);
+  max-width: min(100%, 270px);
+}
+.composer__file svg, .composer__file .composer__thumbx {
+  flex-shrink: 0;
+}
+.composer__file bdi, .chat-msg__file bdi {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.composer__file .composer__thumbx {
+  position: static;
+  color: inherit;
+  background: transparent;
+  font-size: 16px;
+}
+.composer__file .composer__thumbx:hover { background: var(--line); }
+.chat-msg__file {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.chat-msg__file small { opacity: .8; }
 
 .composer__thumb {
   position: relative;
@@ -4467,8 +861,7 @@ textarea {
   line-height: 1;
   display: grid;
   place-items: center;
-  /* Opaque, not translucent: over a light photo a see-through control is
-     invisible exactly when it is needed. */
+
   background: rgba(0, 0, 0, 0.62);
   color: #fff;
 }
@@ -4479,8 +872,6 @@ textarea {
   flex: 1 1 100%;
 }
 
-/* Pictures inside a sent turn. Capped rather than full width so a tall
-   screenshot does not push the text it belongs to off the screen. */
 .chat-msg__pics {
   display: flex;
   flex-wrap: wrap;
@@ -4510,9 +901,6 @@ textarea {
   text-align: center;
 }
 
-/* Stands where the composer stands when the cluster's API is offline: same
-   footprint, same rounded field, so the page does not jump when the cluster
-   comes up. The thread above it stays fully readable — history is local. */
 .chat-offline {
   width: 100%;
   max-width: 820px;
@@ -4534,201 +922,7 @@ textarea {
   font-size: 13.5px;
 }
 
-/* ---- pages (former modals) ------------------------------------------------ */
-
-
-.settings-view--page {
-  width: 100%;
-  max-width: 1100px;
-  margin: 0 auto;
-  display: flex;
-  min-height: 0;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-}
-
-/* ---- top-nav (2026-07-25: sidebar → topbar, matches portal pv-topnav) ---- */
-.brand { margin-right: 8px; }
-.topnav {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-.topnav__item {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  /* Reserve the widest label instead of hugging the current one, so the nav
-     keeps its geometry when the text under it changes. Two things change it:
-     the language (EN "Settings" 105px vs ZH "设置" 80px — the whole row and
-     everything right of the spacer used to slide ~45px on every switch) and
-     `is-on`, which is a heavier weight and therefore wider. */
-  min-width: 105px;
-  gap: 8px;
-  padding: 8px 13px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink-dim);
-  font-family: var(--font-body);
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-.topnav__item:hover { background: var(--surface-2); color: var(--ink); }
-.topnav__item.is-on { background: rgba(37, 99, 235, 0.1); color: var(--electric-ink); font-weight: 600; }
-[data-theme="dark"] .topnav__item.is-on { color: var(--electric-2); }
-.topnav__item:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
-.topnav__icon { width: 18px; height: 18px; flex: none; }
-
-/* A normal laptop window has room for words once the generous desktop
-   footprints are tightened. The old 1500px breakpoint hid every label here,
-   which turned all three state controls into indistinguishable dots on a
-   Retina MacBook. Keep their names visible and spend horizontal room more
-   deliberately instead. */
-@container (max-width: 1320px) {
-  .topbar__layout,
-  .topbar__primary,
-  .topbar__actions {
-    gap: 10px;
-  }
-
-  .topnav__item {
-    min-width: 88px;
-    padding-inline: 10px;
-    gap: 6px;
-  }
-
-  .pill,
-  .pill--market,
-  .topbar__market-actions .pill {
-    width: 124px;
-    min-width: 124px;
-    max-width: 124px;
-    flex: 0 0 124px;
-    gap: 6px;
-    padding-inline: 9px;
-  }
-
-  .acct__btn {
-    max-width: 128px;
-  }
-
-  .spark-balance-pill {
-    max-width: 108px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-}
-
-/* If both groups no longer fit honestly on one line, give each its own line.
-   This is preferable to removing the words: marketplace and cluster controls
-   use the same status-dot grammar, so their labels carry the actual meaning. */
-@container (max-width: 1160px) {
-  .topbar__layout {
-    flex-wrap: wrap;
-    row-gap: 8px;
-  }
-
-  .topbar__primary,
-  .topbar__actions {
-    width: 100%;
-  }
-
-  .topbar__actions {
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    margin-left: 0;
-  }
-}
-
-/* Navigation has distinct pictograms and remains understandable in a truly
-   narrow control window. Status dots do not, so pill labels stay visible and
-   the action row wraps as needed. */
-@container (max-width: 620px) {
-  .topnav__label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-    border: 0;
-  }
-
-  .topnav__item {
-    min-width: 36px;
-    width: 36px;
-    padding: 8px 9px;
-  }
-
-  .acct__btn {
-    max-width: 104px;
-  }
-}
-
-@container (max-width: 420px) {
-  .brand__name {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-    border: 0;
-  }
-
-  .brand__mark {
-    gap: 0;
-  }
-}
-
-/* Hardware floor notice (engine `idletoken_hw_check`). Deliberately loud: a
-   machine that cannot serve layers must not look like a healthy node. */
-.hw-blocked {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 12px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--bad);
-  background: color-mix(in srgb, var(--bad) 10%, transparent);
-  font-size: 13px;
-  line-height: 1.45;
-}
-.hw-blocked strong { font-size: 13px; }
-.hw-blocked__detail { opacity: 0.7; font-size: 12px; }
-
-/* Capability table (G-ADVISE) — the "what can I run" answer. Dim rows are the
-   ones the hardware cannot reach, kept visible on purpose so the user can see
-   how far off they are rather than wondering why a model vanished. */
-.cap-card { margin-top: 12px; }
-.cap-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
-.cap-head h3 { margin: 0; font-size: 15px; }
-.cap-sub { font-size: 12px; opacity: 0.65; }
-.cap-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.cap-table th { text-align: left; font-weight: 500; opacity: 0.6; padding: 4px 8px 6px 0; }
-.cap-table td { padding: 4px 8px 4px 0; border-top: 1px solid var(--hairline, rgba(128,128,128,0.18)); }
-.cap-row--dim td { opacity: 0.55; }
-.cap-yes { color: var(--ok, #30a46c); }
-.cap-hybrid { color: var(--warn, #f5a524); }
-.cap-no, .cap-na { opacity: 0.7; }
-.cap-note { opacity: 0.7; }
-.cap-foot { margin: 10px 0 0; font-size: 12px; opacity: 0.65; line-height: 1.5; }
-.cap-loading, .cap-err { font-size: 13px; opacity: 0.7; }
-
-
-/* ---- markdown in assistant replies --------------------------------------- */
-/* Rhythm first: the thread is read top to bottom, so the vertical spacing
-   between blocks matters more than any single element's styling. Headings get
-   more space above than below so they bind to the text they introduce. */
+.md-stream > * + * { margin-top: 12px; }
 .md > *:first-child { margin-top: 0; }
 .md > *:last-child { margin-bottom: 0; }
 .md p { margin: 0 0 12px; }
@@ -4746,8 +940,7 @@ textarea {
 .md ul, .md ol { margin: 0 0 12px; padding-left: 22px; }
 .md li { margin: 4px 0; }
 .md li > ul, .md li > ol { margin: 4px 0 0; }
-/* A list item whose content is a paragraph must not inherit the paragraph's
-   bottom margin, or every bullet gains a blank line under it. */
+
 .md li > p { margin: 0 0 4px; }
 
 .md a { color: var(--amber); text-decoration: none; }
@@ -4774,9 +967,6 @@ textarea {
   overflow-wrap: anywhere;
 }
 
-/* Code block: a header strip carrying the language and a copy button, then the
-   code. Copying a snippet by hand-selecting across a scrolling thread is
-   miserable, and every mainstream client solved it the same way. */
 .md-code {
   margin: 0 0 14px;
   border: 1px solid var(--line);
@@ -4821,8 +1011,6 @@ textarea {
   white-space: pre;
 }
 
-/* Tables scroll horizontally rather than forcing the whole thread wider — a
-   model can emit a table far wider than any readable measure. */
 .md-tablewrap { overflow-x: auto; margin: 0 0 14px; }
 .md table { border-collapse: collapse; font-size: 13.5px; }
 .md th, .md td {
@@ -4833,14 +1021,10 @@ textarea {
 }
 .md th { background: var(--surface-2); font-weight: 600; }
 
-/* The KV-cache verdict in a reply's stats line. A miss is not an error — it is
-   correct on the first turn of any conversation — so it is muted, not red. */
+.chat-msg__phase { display: inline-block; margin-inline-start: 1ch; max-width: calc(100% - 1ch); }
 .chat-msg__kv { color: var(--ink-faint); }
 .chat-msg__kv--miss { opacity: 0.85; }
 
-/* A failed turn, rendered on the turn itself. Muted rather than alarming: by
-   the time it is read the user already knows it failed; what they need is the
-   text, intact and selectable. */
 .chat-msg__err {
   display: flex;
   align-items: baseline;
@@ -4863,194 +1047,105 @@ textarea {
   overflow-wrap: anywhere;
 }
 
-/* ---- local problem log (Settings -> Data & about) ------------------------- */
-.problems__list {
-  list-style: none;
-  margin: 6px 0 0;
-  padding: 0;
+.desktop {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  height: 100%;
+  background: var(--bg-grad);
 }
-
-.problems__item {
+[hidden] { display: none !important; }
+.masthead, .masthead strong, .masthead nav {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.masthead {
+  justify-content: space-between;
+  padding: 14px clamp(12px, 3.8vw, 42px);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.masthead strong { font: 700 20px/1 var(--font-display); letter-spacing: -.7px; }
+.masthead img { width: 32px; height: 32px; }
+.masthead button {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  padding: 8px clamp(9px, 1.5vw, 20px);
+  background: none;
+  border: none;
+  border-radius: 9px;
+  color: var(--ink-dim);
+}
+.masthead button:is(:hover, [aria-current]) {
+  background: color-mix(in srgb, var(--electric) 9%, var(--surface));
+  color: var(--electric-ink);
+}
+[data-theme="dark"] .masthead button:is(:hover, [aria-current]) { color: #93bbff; }
+.masthead .locale { border: 1px solid var(--line); font-size: 13px; }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--electric); outline-offset: 3px; }
+.screen, .conversation { flex: 1; min-height: 0; overflow: auto; }
+.conversation {
+  display: flex;
+  max-width: 1280px;
+  width: 100%;
+  margin-inline: auto;
+  padding: 24px clamp(12px, 3vw, 38px) 0;
+}
+.local-notice, .preferences { max-width: 740px; margin: 32px auto; padding-inline: 20px; }
+.preferences h2 { font: 600 24px/1.35 var(--font-display); }
+.preferences fieldset {
+  display: grid;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 22px;
+  margin: 0 0 22px;
+  background: var(--surface);
+}
+.preferences legend { font-weight: 600; padding: 0 6px; }
+.preferences label, .preferences code { overflow-wrap: anywhere; }
+.preferences input {
+  width: min(260px, 100%);
+  font: 14px/1.4 var(--font-mono);
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  padding: 9px;
+  margin-inline-start: 12px;
+  border-radius: 8px;
+}
+.preferences input[aria-invalid="true"] { border-color: var(--bad); }
+.preferences small, .setting-hint, .setup-local { font-size: 13px; color: var(--ink-dim); }
+.preferences .linkbtn, .local-notice .linkbtn { margin-inline-start: 14px; }
+.preferences .btn-secondary { width: fit-content; }
+.preferences [role="alert"], .local-notice[role="alert"] { color: var(--bad); }
+.stored { min-width: 0; }
+.stored__head, .stored__item, .stored__confirm {
   display: flex;
   align-items: baseline;
-  gap: 10px;
-  padding: 6px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  font-size: 12px;
-}
-
-.problems__at {
-  flex: none;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  color: var(--ink-faint);
-}
-
-.problems__kind {
-  flex: none;
-  font-size: 11px;
-  color: var(--ink-dim);
-  border: 1px solid var(--line-strong);
-  border-radius: 5px;
-  padding: 0 5px;
-}
-
-/* One line, ellipsised: the log is scanned for "how often" and "which kind"
-   first; the whole sentence is in the tooltip and in the export. */
-.problems__msg {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ink);
-}
-
-.problems__foot {
-  display: flex;
-  gap: 14px;
-  margin-top: 6px;
-  /* Separates the log from the export row below it. Without this "Clear the
-     log" sat flush against "Export diagnostics bundle" and read as its caption
-     — two different actions, one of them destructive. */
-  margin-bottom: 14px;
-}
-
-/* "Connect a client" block (settings → Cluster & API). Two cards, one per
-   scenario in docs/api-surface.md §1 — this machine, and the platform. */
-.endpoints .endpoint-card {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 14px 16px;
-  margin-bottom: 14px;
-  background: var(--surface-2);
-}
-
-.endpoint-card__title {
-  font-weight: 600;
-  font-size: 13.5px;
-  margin-bottom: 2px;
-}
-
-.endpoint-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 10px;
-}
-
-.endpoint-row__label {
-  font-size: 12px;
-  color: var(--ink-faint);
-  min-width: 84px;
-  flex: none;
-}
-
-/* The value can be long (a token, a URL with a port) and must stay readable
-   rather than pushing the Copy button off the row. */
-.endpoint-row__value {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-  flex: 1 1 auto;
-}
-
-.setting-hint--warn {
-  color: var(--warn, #f5a524);
-}
-
-/* One-time notice (first close-to-tray): a quiet bottom-center toast, shown
-   when the window comes back from the tray. Click dismisses. */
-.toast {
-  position: fixed;
-  left: 50%;
-  bottom: 28px;
-  transform: translateX(-50%);
-  z-index: 200;
-  max-width: min(520px, calc(100vw - 32px));
-  padding: 10px 16px;
-  border-radius: 10px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  color: var(--ink);
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 13px;
-  line-height: 1.5;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
-  cursor: pointer;
 }
-
-/* Offline member (liveness sweep, audit 2.8): grayed row + a small badge next
-   to the hostname, in both the pairing panel and the cluster card. */
-.peer--offline,
-.cpeer--offline {
-  opacity: 0.55;
+.stored__dir, .stored__name, .stored__ask { flex: 1 1 140px; overflow-wrap: anywhere; }
+.stored__list { padding: 0; margin: 12px 0 0; list-style: none; }
+.stored__item { padding: 10px 0; border-top: 1px solid var(--line); }
+.stored__dir, .stored__size, .stored__total { font: 12px/1.5 var(--font-mono); color: var(--ink-dim); }
+.stored__confirm { flex-basis: 100%; }
+.stored__partial, .stored__quant { margin-inline-start: 8px; color: var(--ink-dim); }
+.stored .stored__go, .stored__err { color: var(--bad); }
+.local-token-setting { padding-top: 16px; border-top: 1px solid var(--line); }
+.local-token-setting > div { margin-top: 16px; }
+@media (max-width: 620px) {
+  .masthead strong { font-size: 0; gap: 0; }
+  .masthead nav { gap: 0; }
+  .masthead button { font-size: 13px; }
+  .preferences input { display: block; margin: 8px 0 0; }
 }
-.offline-tag {
-  margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  line-height: 1.5;
-  vertical-align: 1px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  color: var(--ink-dim);
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
 }
-
-/* ---- 2026-08-20 audit additions ------------------------------------------ */
-
-/* About: the outbound links (Settings → Data & about). A column rather than a
-   row — the labels are sentences, not chips, and wrapping them mid-phrase is
-   how a link list stops looking like one. */
-.about-links {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-/* Terms / privacy policy, read in the app (see SettingsPanel LegalDocs). Tall
-   and scrollable: these are long documents, and a dialog that clips them is a
-   dialog that hides the clause someone came to read. */
-.modal--legal {
-  max-width: 760px;
-  max-height: 80vh;
-  overflow-y: auto;
-}
-
-/* A remote image in a model reply is not loaded (A-P2-3). Shown as a marker
-   rather than dropped: the reply did contain something, and a silent removal
-   would read as the model having produced nothing there. */
-.md-img-blocked {
-  display: inline-block;
-  padding: 1px 6px;
-  border: 1px dashed var(--line);
-  border-radius: 4px;
-  font-size: 12px;
-  color: var(--ink-faint);
-}
-.md-img { max-width: 100%; border-radius: 6px; }
-.spark-balance-pill {
-  border: 1px solid color-mix(in srgb, var(--amber) 38%, var(--line));
-  background: color-mix(in srgb, var(--amber) 8%, var(--surface));
-  color: var(--electric-ink); border-radius: 999px; padding: 7px 11px;
-  font: 600 12px/1 var(--font-mono); white-space: nowrap; cursor: pointer;
-}
-[data-theme="dark"] .spark-balance-pill { color: var(--electric-2); }
-.spark-balance-pill:hover { border-color: var(--amber); }
-.spark-balance-pill:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
-/* The balance could not be fetched. Muted rather than alarming: the machine is
-   working fine, one read failed — and the same amber as a healthy pill would
-   make a broken link look like a number that is merely still arriving. */
-.spark-balance-pill--failed {
-  border-color: color-mix(in srgb, var(--ink) 22%, var(--line));
-  background: var(--surface);
-  color: color-mix(in srgb, var(--ink) 62%, transparent);
-}
-.spark-balance-pill--failed:hover { border-color: color-mix(in srgb, var(--ink) 40%, var(--line)); }

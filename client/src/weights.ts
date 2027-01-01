@@ -13,34 +13,24 @@
 // appearing only at load time.
 
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { mmprojLocalName, mtpDraftLocalName, requiresMtpDraft } from "./models";
 import type { ModelManifest, SplitPart } from "./models";
-import { inTauri } from "./platform";
+import { catalog } from "./distribution";
+import { inTauri } from "./nativeHost";
 
 export interface DownloadTarget {
   repo: string;
   file: string;
-  /** Declared bytes of `file` ITSELF — for a split model that is the first
-   *  part only; the other files carry their own `bytes` in `parts`. 0 = not
-   *  stated, in which case the server's value wins. */
+  /** Size of the first file. Each additional shard has its own size. */
   expectBytes: number;
-  /** SHA-256 pinned by the manifest. "" = not pinned (curation gap): the
-   *  integrity gate then has nothing to check — it never invents a hash. */
+  /** The desktop requires an exact SHA-256 for every catalog asset. */
   sha256: string;
-  /** HF repo commit to download from. "" = not pinned; the engine then falls
-   *  back to the moving branch. */
+  /** Original commit. The host also uses this to resolve the ModelScope pin. */
   revision: string;
   /** Split GGUF: the parts after `file`. Empty = single-file. The engine is
    *  handed `file`; every part must nonetheless land complete and verified. */
   parts: SplitPart[];
-  /** Local file name, when it must differ from the remote one. Absent = save
-   *  under `file`.
-   *
-   *  Weights never need this: their names already carry the model
-   *  (`Qwen3.5-9B-UD-IQ2_XXS.gguf`). Vision towers do — NINE curated models
-   *  publish theirs as `mmproj-F16.gguf`, all different files, and one model
-   *  folder cannot hold two files of the same name. */
+  /** Catalog path on disk when different from the remote path. */
   saveAs?: string;
 }
 
@@ -58,7 +48,9 @@ export function targetLocalName(t: DownloadTarget): string {
  * the first variant. Large models without variants (the MLA-MoE family) use the
  * top-level sources[0].repo plus default_gguf.
  */
-export function resolveDownload(man: ModelManifest, quant?: string): DownloadTarget | null {
+export function resolveDownload(man: ModelManifest, quant?: string, packageKey?: string): DownloadTarget | null {
+  if (man.backend === "local") return packageAssets(man, quant, packageKey)[0].target;
+  if (packageKey) throw new Error(`[WEIGHTS_VARIANT_UNKNOWN] ${man.id}`);
   const variants = man.variants ?? [];
   let v = null as (typeof variants)[number] | null;
   if (variants.length > 0) {
@@ -156,12 +148,51 @@ export function resolveMtpDraftDownload(man: ModelManifest, quant?: string): Dow
     sha256: mtp.sha256, revision: mtp.revision, parts, saveAs: mtpDraftLocalName(man) };
 }
 
-export type ModelAssetKind = "model" | "vision" | "mtp";
-export interface ModelAsset { kind: ModelAssetKind; target: DownloadTarget }
+export type ModelAssetKind = "model" | "vision" | "mtp" | "draft";
+export interface ModelAsset {
+  kind: ModelAssetKind;
+  target: DownloadTarget;
+  prepareBytes?: number;
+  temporaryBytes?: number;
+}
+
+// Resolve the selected profile from the bundled catalog. A precision can
+// identify several incompatible packages, including different shard sets.
+function packageAssets(man: ModelManifest, quant?: string, packageKey?: string): ModelAsset[] {
+  const requested = quant || (packageKey ? "" : man.default_quant);
+  const matches = man.variants?.filter(v => v.localProfile && (!requested || v.quant === requested)
+    && (!packageKey || v.localProfile.key === packageKey)) ?? [];
+  const profile = matches.length === 1 && catalog.profiles.find(p =>
+    p.key === matches[0].localProfile?.key && p.quant === matches[0].quant
+    && catalog.models[p.family as keyof typeof catalog.models].id === man.id);
+  if (!profile) throw new Error(`[WEIGHTS_VARIANT_UNKNOWN] ${man.id} ${packageKey || requested}`);
+  const assets: ModelAsset[] = [];
+  for (const key of profile.files) {
+    const a = catalog.assets[key as keyof typeof catalog.assets];
+    const { file, repo, revision, sha256, bytes } = a;
+    const names = "remote" in a ? { file: a.remote, saveAs: file } : { file };
+    const main = assets[0]?.target;
+    // One operation reserves and resumes all numbered main shards. Keep
+    // independent sidecars separate even when published in the same repo.
+    if (main && main.repo === repo && main.revision === revision
+      && /-\d{5}-of-\d{5}\.gguf$/.test(file)) {
+      main.parts.push({ ...names, bytes, sha256 });
+    } else {
+      assets.push({ kind: main ? "draft" : "model",
+        target: { ...names, repo, revision, sha256, expectBytes: bytes, parts: [] } });
+    }
+  }
+  const prepare = ("prepare" in profile ? profile.prepare ?? 0 : 0) * 1024 ** 2;
+  assets[0].prepareBytes = prepare;
+  // Conversion and scratch files share the model volume.
+  assets[0].temporaryBytes = 0;
+  return assets;
+}
 
 /** One selected model is one bundle: the main split set and every dependency. */
-export function resolveModelAssets(man: ModelManifest, quant?: string): ModelAsset[] {
-  const main = resolveDownload(man, quant);
+export function resolveModelAssets(man: ModelManifest, quant?: string, packageKey?: string): ModelAsset[] {
+  if (man.backend === "local") return packageAssets(man, quant, packageKey);
+  const main = resolveDownload(man, quant, packageKey);
   if (!main) throw new Error(`[WEIGHTS_ASSET_INVALID] ${man.id}`);
   const assets: ModelAsset[] = [{ kind: "model", target: main }];
   const vision = resolveMmprojDownload(man);
@@ -176,6 +207,8 @@ export interface LocalModelAsset extends ModelAsset {
   complete: boolean;
   verified: boolean;
   haveBytes: number;
+  /** A completed shard cannot offset a missing sibling's download. */
+  members?: WeightsState[];
 }
 
 type StateReader = typeof weightsState;
@@ -186,13 +219,16 @@ async function inspectAsset(asset: ModelAsset, dir: string, read: StateReader): 
   const complete = states.every(s => s.complete);
   return { ...asset, path: complete ? states[0].path : "", complete,
     verified: complete && states.every(s => s.verified),
-    haveBytes: states.reduce((n, s) => n + s.have_bytes, 0) };
+    haveBytes: states.reduce((n, s) => n + s.have_bytes, 0), members: states };
 }
 
 export async function resolveLocalModelAssets(args: {
-  modelDir: string; manifest: ModelManifest; quant?: string;
+  modelDir: string; manifest: ModelManifest; quant?: string; packageKey?: string;
 }): Promise<LocalModelAsset[]> {
-  const assets = resolveModelAssets(args.manifest, args.quant);
+  const assets = resolveModelAssets(args.manifest, args.quant, args.packageKey);
+  if (!inTauri() && args.manifest.backend === "local") {
+    return assets.map(asset => ({ ...asset, path: "", complete: false, verified: false, haveBytes: 0 }));
+  }
   if (!inTauri()) return assets.map(asset => ({ ...asset, path: "(dev-sim)",
     complete: true, verified: true, haveBytes: 0 }));
   const dir = args.modelDir || await defaultModelDir();
@@ -214,7 +250,7 @@ export async function mtpDraftLocalPath(modelDir: string, man: ModelManifest, qu
 /** Shared transaction for download controls and startup. Injectable I/O keeps
  * cancellation, partial files and repair behaviour testable without a webview. */
 export async function prepareModelAssets(args: {
-  modelDir: string; manifest: ModelManifest; quant?: string;
+  modelDir: string; manifest: ModelManifest; quant?: string; packageKey?: string;
   fetchMissing: "all" | "dependencies" | false;
   cancelled?: () => boolean;
   fetch: (asset: ModelAsset) => Promise<boolean>;
@@ -223,7 +259,7 @@ export async function prepareModelAssets(args: {
 }): Promise<LocalModelAsset[]> {
   const read = args.read ?? weightsState;
   const verify = args.verify ?? verifyWeights;
-  const assets = resolveModelAssets(args.manifest, args.quant);
+  const assets = resolveModelAssets(args.manifest, args.quant, args.packageKey);
   const dir = args.modelDir || await defaultModelDir();
   const checkCancelled = () => {
     if (args.cancelled?.()) throw new WeightsCancelled("cancelled (model preparation stopped)");
@@ -239,12 +275,12 @@ export async function prepareModelAssets(args: {
       const t = asset.target;
       const files = [{ file: targetLocalName(t), sha256: t.sha256, bytes: t.expectBytes },
         ...t.parts.map(p => ({ file: p.saveAs ?? p.file, sha256: p.sha256 ?? "", bytes: p.bytes ?? 0 }))];
-      // An incomplete split set can still contain corrupt completed members.
-      // Check every existing member first so the single fetch below repairs
-      // all missing/corrupt shards, not just the first failure on each click.
+      // Verify completed shards before fetching. A conflicting revision
+      // must remain intact and requires an explicit user decision.
       for (const f of files) {
         checkCancelled();
         const member = await read(dir, f.file, f.bytes, f.sha256);
+        checkCancelled();
         if (!member.complete || member.verified) continue;
         try {
           // One operation id covers every shard so Cancel reaches the active
@@ -252,9 +288,7 @@ export async function prepareModelAssets(args: {
           await verify({ id: targetLocalName(t), destDir: dir, file: f.file, sha256: f.sha256 });
         } catch (e) {
           checkCancelled();
-          // The hash gate removed this corrupt member. Continue checking its
-          // siblings before the authorized repair; other errors stop the job.
-          if (!canFetch || !String(e).includes("WEIGHTS_SHA256_MISMATCH")) throw e;
+          throw e;
         }
       }
       state = await inspectAsset(asset, dir, read);
@@ -333,6 +367,7 @@ export interface WeightsState {
   path: string;
   complete: boolean;
   have_bytes: number;
+  partial_bytes?: number;
   /** Passed the SHA-256 gate (or nothing was pinned). `complete && !verified`
    *  means: run verifyWeights before serving this file. */
   verified: boolean;
@@ -355,8 +390,7 @@ export async function weightsState(
  * Verify an already-downloaded file against the manifest hash (the serve-path
  * gate for files that came from model_fetch.sh or predate the gate). Slow on
  * big files — progress arrives on the same weights-fetch channel under `id`.
- * A mismatch DELETES the file and rejects: red, no automatic retry (decision
- * 2026-08-15); recovery is a fresh download.
+ * Mismatched existing files remain in place and stop deployment.
  */
 export async function verifyWeights(args: {
   id: string;
@@ -370,36 +404,6 @@ export async function verifyWeights(args: {
     file: args.file,
     expectSha256: args.sha256,
   });
-}
-
-export interface FetchProgress {
-  id: string;
-  // "cancelled" is distinct from "error" on purpose: the user asking to stop is
-  // not a failure, and reporting it as one made the client apologise for doing
-  // what it was told (see weights.rs).
-  kind: "probe" | "progress" | "done" | "error" | "cancelled";
-  /** Which endpoint is serving the bytes. Diagnostics only — the UI
-   *  deliberately never shows where a download comes from. */
-  endpoint?: string;
-  have?: number;
-  total?: number;
-  /** Current I/O phase. During verification, `have` remains the monotonic
-   * whole-model download position while these phase counters describe the
-   * local hash pass. */
-  phase?: "probing" | "downloading" | "verifying";
-  phaseHave?: number;
-  phaseTotal?: number;
-  part?: number;
-  parts?: number;
-  note?: string;
-  path?: string;
-  message?: string;
-}
-
-/** Subscribe to download progress. Returns the unsubscribe function. */
-export async function onFetchProgress(cb: (p: FetchProgress) => void): Promise<() => void> {
-  const un = await listen<FetchProgress>("weights-fetch", (e) => cb(e.payload));
-  return () => un();
 }
 
 /**
@@ -421,47 +425,8 @@ export function isWeightsCancelled(e: unknown): boolean {
   return e instanceof WeightsCancelled;
 }
 
-/** Ids whose cancel WE asked for, so the rejection that follows can be
- *  classified as intent rather than failure.
- *
- *  Kept here rather than in the caller because of an ordering trap: the engine
- *  emits its `cancelled` progress event and returns the command error at
- *  roughly the same moment, and a caller that clears its own flag on the event
- *  is no longer holding it when the rejection lands. Nothing clears this set
- *  except the rejection it exists to explain. */
-const cancelRequested = new Set<string>();
-
-/**
- * Download weights. Leaving `endpoints` empty tries huggingface.co first and
- * then hf-mirror.com; passing endpoints uses only those (mirroring the script's
- * HF_ENDPOINT: when the user names one, do not silently try elsewhere).
- */
-export async function fetchWeights(args: {
-  id: string;
-  target: DownloadTarget;
-  destDir: string;
-  endpoints?: string[];
-}): Promise<void> {
-  cancelRequested.delete(args.id);
-  try {
-    await invoke("weights_fetch", {
-      id: args.id,
-      repo: args.target.repo,
-      file: args.target.file,
-      destDir: args.destDir,
-      expectBytes: args.target.expectBytes,
-      expectSha256: args.target.sha256,
-      revision: args.target.revision,
-      parts: args.target.parts,
-      saveAs: args.target.saveAs ?? "",
-      endpoints: args.endpoints ?? [],
-    });
-  } catch (e) {
-    if (cancelRequested.delete(args.id)) throw new WeightsCancelled(String(e));
-    throw e;
-  }
-}
-
+// Transfers are authorized and cancelled by the native deployment job.
+// The UI only inspects local inventory and cannot provide a remote source.
 /** One logical model on this machine, as found by recursively scanning the
  * configured model folder. Split GGUF parts are grouped into one row. */
 export interface StoredWeights {
@@ -483,11 +448,6 @@ export async function listWeights(destDir: string): Promise<StoredWeights[]> {
  *  Returns the bytes freed. */
 export async function deleteWeights(destDir: string, files: string[]): Promise<number> {
   return invoke<number>("weights_delete", { destDir, files });
-}
-
-export async function cancelFetch(id: string): Promise<boolean> {
-  cancelRequested.add(id);
-  return invoke<boolean>("weights_cancel", { id });
 }
 
 /**
@@ -513,6 +473,7 @@ export async function resolveLocalWeights(args: {
   modelDir: string;
   manifest: ModelManifest;
   quant?: string;
+  packageKey?: string;
 }): Promise<{
   path: string;
   needsDownload: boolean;
@@ -527,23 +488,32 @@ export async function resolveLocalWeights(args: {
    *  manifest decorative. */
   needsVerify: boolean;
 }> {
+  if (args.manifest.backend === "local") {
+    const assets = await resolveLocalModelAssets(args);
+    const complete = assets.every(a => a.complete);
+    return {
+      target: assets[0].target, path: complete ? assets[0].path : "",
+      needsDownload: !complete, needsVerify: complete && assets.some(a => !a.verified),
+      haveBytes: complete ? 0 : assets.reduce((n, a) => n + a.haveBytes, 0),
+    };
+  }
   // Browser dev build: no engine, no filesystem, so every call below throws on
   // the missing Tauri bridge — which blocked "run on this machine alone", a
   // headline mode, from being reachable in the dev sim at all. Report the
   // weights as present. inTauri() is false ONLY under `vite dev`/`preview`;
   // the packaged app always takes the real path below.
   if (!inTauri()) return { path: "(dev-sim)", needsDownload: false, target: null, haveBytes: 0, needsVerify: false };
-  const target = resolveDownload(args.manifest, args.quant);
+  const target = resolveDownload(args.manifest, args.quant, args.packageKey);
   if (!target) return { path: "", needsDownload: false, target: null, haveBytes: 0, needsVerify: false };
   const dir = args.modelDir || (await defaultModelDir());
   // Every file of a split model must be present — llama.cpp opens part 1 and
   // finds the rest by name in the same directory, so "part 1 exists" alone
   // says nothing. Checked file by file because that is the granularity the
   // engine side works at: each part has its own bytes, hash, and marker.
-  const st = await weightsState(dir, target.file, target.expectBytes, target.sha256);
+  const st = await weightsState(dir, targetLocalName(target), target.expectBytes, target.sha256);
   const states = [st];
   for (const p of target.parts) {
-    states.push(await weightsState(dir, p.file, p.bytes ?? 0, p.sha256 ?? ""));
+    states.push(await weightsState(dir, p.saveAs ?? p.file, p.bytes ?? 0, p.sha256 ?? ""));
   }
   const complete = states.every((s) => s.complete);
   return {

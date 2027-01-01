@@ -1,31 +1,30 @@
 {
-  "name": "idletoken-client",
-  "version": "0.1.94",
+  "name": "idletoken-local",
+  "version": "0.1.95",
   "private": true,
-  "description": "IdleToken desktop/mobile client — Tauri v2 shell over a decoupled web frontend that drives the native inference engine as a sidecar.",
+  "description": "IdleToken desktop app for local inference",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
-    "build:release": "tsc && vite build --mode release",
-    "preview": "vite preview",
-    "tauri": "tauri"
+    "build": "tsc && vite build"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2.7.2",
     "@tauri-apps/plugin-shell": "^2.2.0",
+    "fflate": "0.8.3",
+    "pdfjs-dist": "5.4.624",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.1.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.6.3",
     "vite": "^6.0.3"
-  }
+  },
+  "license": "Apache-2.0"
 }

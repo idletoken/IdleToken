@@ -6,20 +6,31 @@
 // built from the manifests can only show what it thought to ask for. Anything
 // found that no manifest claims is still listed, by file name; it is on the
 // disk either way, and hiding it would defeat the point of the screen.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "./i18n";
 import { fmtBytes, fmtQuant } from "./format";
 import { describeGguf } from "./models";
 import { defaultModelDir, deleteWeights, listWeights, type StoredWeights } from "./weights";
 
-export default function StoredModels(props: {
+type Props = {
   /** settings.modelDir; empty = the platform default folder. */
   modelDir: string;
+  locked?: boolean;
   /** Tell the app to re-check the selected model's weights after a deletion —
    *  otherwise the row above still says "ready" for a file that is gone. */
   onChanged?: () => void;
-}) {
+};
+
+export default function StoredModels(props: Props) {
+  // Retire pending scans and confirmations together with their directory.
+  // A response for one folder must never authorize removal in another.
+  return <Inventory key={props.modelDir} {...props} />;
+}
+
+function Inventory(props: Props) {
   const { t } = useI18n();
+  const generation = useRef(0);
+  const removing = useRef(false);
   const [dir, setDir] = useState("");
   const [files, setFiles] = useState<StoredWeights[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -27,14 +38,19 @@ export default function StoredModels(props: {
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
+    const request = ++generation.current;
     try {
       const d = props.modelDir || (await defaultModelDir());
+      const inventory = await listWeights(d);
+      if (request !== generation.current) return;
       setDir(d);
-      setFiles(await listWeights(d));
+      setFiles(inventory);
       setError(null);
     } catch (e) {
       // Outside Tauri (browser dev build) there is no folder to read. Say so
       // once instead of rendering an empty list that claims the disk is clean.
+      if (request !== generation.current) return;
+      setDir(props.modelDir);
       setFiles([]);
       setError(String(e));
     }
@@ -42,9 +58,14 @@ export default function StoredModels(props: {
 
   useEffect(() => {
     void load();
+    return () => { ++generation.current; };
   }, [load]);
 
+  useEffect(() => { if (props.locked) setConfirming(null); }, [props.locked]);
+
   const remove = async (weights: StoredWeights) => {
+    if (props.locked || removing.current || !dir || confirming !== weights.file || !files?.includes(weights)) return;
+    removing.current = true;
     setBusy(weights.file);
     setConfirming(null);
     try {
@@ -57,6 +78,7 @@ export default function StoredModels(props: {
       // still has open — the message says which file, so it is actionable.
       setError(String(e));
     } finally {
+      removing.current = false;
       setBusy(null);
     }
   };
@@ -99,14 +121,14 @@ export default function StoredModels(props: {
                     <button className="linkbtn" onClick={() => setConfirming(null)}>
                       {t("store.keep")}
                     </button>
-                    <button className="linkbtn stored__go" onClick={() => void remove(f)}>
+                    <button className="linkbtn stored__go" disabled={props.locked || busy !== null} onClick={() => void remove(f)}>
                       {t("store.confirm")}
                     </button>
                   </span>
                 ) : (
                   <button
                     className="linkbtn"
-                    disabled={busy === f.file}
+                    disabled={props.locked || busy !== null}
                     onClick={() => setConfirming(f.file)}
                   >
                     {busy === f.file ? t("store.deleting") : t("store.delete")}

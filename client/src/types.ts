@@ -1,15 +1,46 @@
-// Mirrors the engine's `idletoken-worker --probe-json` output (src/common/resource.c).
+// Mirrors the coordinator's local probe (src/common/resource.c).
 // All byte counts are raw integers.
+export type DeviceKind = "cpu" | "discrete" | "integrated" | "unified";
+export type ComputeApi = "cpu" | "cuda" | "metal" | "hip" | "sycl" | "vulkan";
+export interface ComputeTarget {
+  targetId: string;
+  kind: DeviceKind;
+  api: ComputeApi;
+  vendor: string;
+  architecture: string;
+  driver: string;
+  /** Targets with equal memoryPool share the same physical memory. */
+  memoryPool: string;
+  memoryBytes: number;
+  usableBytes: number;
+}
+export interface DeviceInventory {
+  schema: 2;
+  /** Local comparison only. Free memory, user limits and hostnames are excluded. */
+  fingerprint: string;
+  /** True only when the Metal fingerprint binds both macOS version and build. */
+  metalBuildKnown?: boolean;
+  arch: string;
+  abi: string;
+  isa: string[];
+  devices: ComputeTarget[];
+}
 export interface ProbeJson {
   hostname: string;
   // "macos" since the Metal backend landed (2026-08-12). The engine
   // (src/common/resource.c) has emitted it from the start; this union simply
   // never listed it, so the type was claiming a Mac probe is impossible.
   os: "windows" | "linux" | "macos" | "unknown";
+  /** Architecture of the bundled desktop runtime, supplied by the native host. */
+  runtime_target?: string;
+  inventory?: DeviceInventory;
   cpu_count: number;
   gpu_name: string;
+  gpu_vendor?: string;
   cc_major: number;
   cc_minor: number;
+  /** Measured NVML count. PCI-ordered CUDA ordinal zero may differ from NVML index zero. */
+  cuda_device_count?: number;
   unified_memory: boolean;
   vram_total: number;
   vram_used_other: number;
@@ -26,11 +57,13 @@ export interface ProbeJson {
    * False means the Windows value is the WDDM formula fallback. */
   ram_expert_measured?: boolean;
   disk_avail: number;
-  // Hardware floor verdict from the engine (src/common/resource.c
-  // `idletoken_hw_check`). 0 = OK; anything else means this machine cannot serve
-  // layers and the UI must say so instead of showing a healthy-looking card.
-  // The engine owns the rule; the client only renders its verdict.
+  // Legacy CUDA / Metal runtime verdict. Do not use this GPU-only result
+  // to hide an unrelated target approved through the capability registry.
+  /** NVML driver or macOS ProductVersion for Metal. Empty when unavailable. */
   driver_version?: string;
+  /** Optional NVML hints. Zero or absent means unknown, not zero bandwidth. */
+  memory_bus_bits?: number;
+  memory_clock_max_mhz?: number;
   hw_status?: HwStatus;
   hw_reason?: string;
 }

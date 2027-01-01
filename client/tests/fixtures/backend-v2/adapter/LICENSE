@@ -1,0 +1,5 @@
+IDLETOKEN_SYNTHETIC_BACKEND_TEST_ONLY
+
+This synthetic test adapter and its test program use the repository's
+Apache-2.0 license. They contain no model and perform no AI inference.
+Keep these fixtures out of application and runtime releases.

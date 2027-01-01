@@ -251,12 +251,8 @@ static void put_num_field(sb_t *b, const char *body, size_t len,
 }
 
 char *idletoken_sampling_fields(const char *body, size_t len, size_t *out_len) {
-    /* The engine's thinking budget rides here so a local caller's
-     * `reasoning_budget_tokens` survives a borrow: it is a plain number (or -1
-     * for "no budget"), so it seals like any other sampling control, with no
-     * change to overflow.c's format string. The gateway's sealed allowlist is
-     * derived from THIS list (sealed-envelope-contract.spec.ts), so adding it
-     * here is what makes the platform accept it on the borrowed leg. */
+    /* Keep reasoning_budget_tokens as a numeric sampling control. The client
+     * and protocol compatibility checks use this exact list of supported fields. */
     static const char *keys[] = { "temperature", "top_p", "top_k", "min_p",
         "repeat_penalty", "presence_penalty", "frequency_penalty", "seed", "stop",
         "response_format", "logit_bias", "reasoning_budget_tokens" };

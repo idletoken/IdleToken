@@ -7,21 +7,30 @@
 // when the coordinator loads it, so after changing the setting the local value
 // names a model nothing is running.
 import { useEffect, useState } from "react";
-import { inTauri } from "./platform";
+import { inTauri } from "./nativeHost";
 import type { ClusterApi } from "./pairing";
 
 export interface ClusterStats {
   requests: number;
+  queue_depth?: number;
+  local_waiting?: number;
+  local_running?: number;
+  community_running?: number;
   input_tokens: number;
   output_tokens: number;
   cache_hits?: number; // KV prefix reuse hits (undefined on older engines)
   cached_tokens?: number; // cumulative prefill tokens saved
   uptime_s: number;
   last_tok_per_s: number;
+  last_prefill_tok_per_s?: number;
   // What the cluster is ACTUALLY serving, straight from the coordinator that
   // loaded it. Absent on older engines — the UI then says nothing rather than
   // falling back to the local setting, which is a different claim.
   model?: string;
+  package_key?: string;
+  pid?: number;
+  api_port?: number;
+  vision?: boolean;
   model_label?: string;
   quant?: string;
   // v2 llamacpp mode: the coordinator supervises a llama-server child and
@@ -84,13 +93,16 @@ export function useClusterStats(
     simModel?: ServedModel;
     /** Stop as soon as `model_label` is known (see above). */
     modelOnly?: boolean;
+    /** Same-address restarts must never inherit a previous instance's stats. */
+    instance?: string;
   }
 ): ClusterStats | null {
-  const [stats, setStats] = useState<ClusterStats | null>(null);
+  const [reading, publish] = useState<{ scope: string; stats: ClusterStats } | null>(null);
   const simModel = opts?.simModel;
   const modelOnly = !!opts?.modelOnly;
   const status = api?.status;
   const baseUrl = api?.baseUrl;
+  const scope = JSON.stringify([source, baseUrl, opts?.instance]);
 
   useEffect(() => {
     // Offline: forget what we knew. These numbers — and above all the served
@@ -98,10 +110,11 @@ export function useClusterStats(
     // through a restart is how a switch ends up displaying the model it just
     // replaced.
     if (!baseUrl || status !== "online") {
-      setStats(null);
+      publish(null);
       return;
     }
     let live = true;
+    let sequence = 0;
     let timer: ReturnType<typeof setInterval> | null = null;
     let simBase = { requests: 0, tokens: 0 };
     const done = () => {
@@ -110,6 +123,10 @@ export function useClusterStats(
     };
     const tick = async () => {
       if (!live) return;
+      const request = ++sequence;
+      const setStats = (stats: ClusterStats | null) => {
+        if (live && request === sequence) publish(stats ? { scope, stats } : null);
+      };
       if (inTauri()) {
         try {
           const { invoke } = await import("@tauri-apps/api/core");
@@ -119,7 +136,7 @@ export function useClusterStats(
           // Asked for the model and got it: nothing left to poll for.
           if (modelOnly && v.model_label) done();
         } catch {
-          /* stats are best-effort; the row just stays as-is */
+          if (live) setStats(null);
         }
       } else if (source === "dev-sim") {
         simBase = { requests: simBase.requests + (Math.random() < 0.4 ? 1 : 0), tokens: simBase.tokens + 40 };
@@ -131,6 +148,7 @@ export function useClusterStats(
           output_tokens: Math.floor(simBase.tokens * 0.4),
           uptime_s: Math.floor(performance.now() / 1000) + 60,
           last_tok_per_s: 9.5,
+          last_prefill_tok_per_s: 412.3,
           model: g_simLoadedModel?.id,
           model_label: g_simLoadedModel?.label,
           quant: g_simLoadedModel?.quant,
@@ -144,9 +162,9 @@ export function useClusterStats(
       live = false;
       done();
     };
-  }, [status, baseUrl, source, modelOnly]);
+  }, [status, baseUrl, source, modelOnly, scope]);
 
-  return stats;
+  return status === "online" && reading?.scope === scope ? reading.stats : null;
 }
 
 /** The served model as a value, or null while the coordinator has not said. */

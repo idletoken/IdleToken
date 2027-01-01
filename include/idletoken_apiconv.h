@@ -30,7 +30,7 @@ long idletoken_json_value_len(const char *v, const char *end);
  * comma-prefixed JSON fields. Absent/null controls stay absent. Strings and
  * schema objects retain their exact escaping and structure.
  * Caller owns and wipes the result; NULL means invalid fields or allocation
- * failure. Shared by sealed provider requests and local overflow requests. */
+ * failure. Shared by the protocol conversion paths. */
 char *idletoken_sampling_fields(const char *body, size_t len, size_t *out_len);
 
 /* Raw span (still escaped, quotes excluded) of `key` at the top level of

@@ -8,21 +8,31 @@
 // 2026-08-11: conversations + a sidebar. One rolling transcript meant the only
 // way to start a clean topic was "clear history", which threw the old one away.
 // The dashboard's one-shot launcher box is gone too — chatting has one home.
-import { useEffect, useMemo, useRef, useState } from "react";
-import Markdown from "./Markdown";
-import { UserAvatar, type UserIdentity } from "./Avatar";
+import { CloseIcon } from "./CloseIcon";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import Markdown, { StreamingMarkdown } from "./Markdown";
+import { copyText } from "./copyText";
+import { UserAvatar, type UserIdentity } from "./ChatAvatar";
 import { useI18n } from "./i18n";
-import { inTauri } from "./platform";
+import { inTauri } from "./nativeHost";
+import { serviceInstance, type DeploymentStatus } from "./deploymentState";
 import type { ClusterApi } from "./pairing";
 import { recordProblem } from "./problems";
 import { useClusterStats, servedModelOf } from "./clusterStats";
-import { attachmentFromFile, splitDataUrl, type Attachment } from "./images";
-import { getManifest } from "./models";
+import { splitDataUrl } from "./images";
+import { fileAccept, pictureAccept, pastedFiles, withDocuments, type ChatDocument } from "./chatFiles";
+import { useChatFiles } from "./useChatFiles";
+import { getManifest, getVariant } from "./models";
+import { chatEfforts, type ChatEffort } from "./localModels";
 import { fmtQuant } from "./format";
 
+
 interface ChatMsg {
+  /** Old saved turns retain their local-only routing when reopened. */
+  meetingTrial?: boolean;
   role: "user" | "assistant";
   text: string;
+  documents?: ChatDocument[];
   /** Pictures attached to this turn, as data: URLs.
    *
    *  `images` is the ORIGINAL bytes and is deliberately NOT persisted (see
@@ -51,6 +61,11 @@ interface ChatMsg {
     ttftMs: number;
     totalMs: number;
     tokens: number;
+    /** Absent on old transcripts and streams without terminal usage. */
+    counted?: boolean;
+    /** Native timings for this reply. Older transcripts may lack either rate. */
+    prefillTps?: number;
+    decodeTps?: number;
     /** Prompt tokens served from the cluster's KV cache, and the prompt's total
      *  length. Recorded per reply so "is the cache working?" is answerable by
      *  looking at the transcript, not by catching a progress line as it goes by. */
@@ -59,12 +74,67 @@ interface ChatMsg {
   };
 }
 
+function ReplyStats({ stats }: { stats: NonNullable<ChatMsg["stats"]> }) {
+  const { t } = useI18n();
+  const { promptTokens, reused = 0 } = stats;
+  const prefill = promptTokens != null && promptTokens >= reused ? promptTokens - reused : undefined;
+  const phase = (label: string, count?: number, rate?: number, estimated = false) => {
+    const speed = rate != null && Number.isFinite(rate) && rate > 0 ? rate.toFixed(1) : null;
+    if (count == null && !speed) return null;
+    return (
+      <span className="chat-msg__phase">
+        {" · "}{label}
+        {count != null && " " + t(estimated ? "chat.estimatedTokens" : "chat.tokens", { n: count })}
+        {speed && " " + t("chat.phaseSpeed", { rate: speed })}
+      </span>
+    );
+  };
+  return (
+    <div className="chat-msg__stats">
+      {t("chat.firstToken", { ttft: (stats.ttftMs / 1000).toFixed(1) })}
+      {phase(t("stats.prefill"), prefill, prefill === 0 ? undefined : stats.prefillTps)}
+      {phase(t("stats.decode"), stats.tokens, stats.decodeTps, !stats.counted)}
+      {promptTokens ? (
+        <span className={reused ? "chat-msg__kv" : "chat-msg__kv chat-msg__kv--miss"}>
+          {" · "}
+          {reused ? t("chat.kvHit", { reused, total: promptTokens }) : t("chat.kvMiss", { total: promptTokens })}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 interface Conversation {
+  // Keep follow-ups local too: they replay earlier notes, even if the user
+  // later changes the global queue policy or the transcript is truncated.
+  localOnly?: boolean;
   id: string;
   title: string;
   msgs: ChatMsg[];
   updatedAt: number;
 }
+
+// One writer per request. Only the visible bubble subscribes to this frequently
+// changing snapshot. Navigation and storage can still read it at any time.
+function createReply() {
+  let message: ChatMsg = { role: "assistant", text: "" };
+  const listeners = new Set<() => void>();
+  return {
+    snapshot: () => message,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => { listeners.delete(notify); };
+    },
+    append(kind: "delta" | "reasoning", text: string) {
+      message = kind === "reasoning"
+        ? { ...message, reasoning: (message.reasoning ?? "") + text }
+        : { ...message, text: message.text + text };
+      for (const notify of listeners) notify();
+    },
+  };
+}
+type Reply = ReturnType<typeof createReply>;
+const noSubscription = () => () => {};
 
 /** A generation in flight, one per conversation.
  *
@@ -78,6 +148,7 @@ interface Conversation {
 interface LiveGen {
   /** Passed to `api_chat_cancel`, and what tags this stream's `api-chat` events. */
   reqId: string;
+  reply?: Reply;
   phase: "waiting" | "prefill" | "streaming";
   prefill: { done: number; total: number; reused: number } | null;
   startedAt: number;
@@ -139,7 +210,8 @@ function loadConversations(): Conversation[] {
       if (Array.isArray(parsed)) {
         return parsed.slice(0, MAX_CONVOS).map((c) => {
           const msgs = settleTail(c.msgs);
-          return { ...c, msgs, title: msgs.length ? titleOf(msgs) : c.title };
+          const localOnly = c.localOnly || msgs.some(m => m.meetingTrial) || undefined;
+          return { ...c, msgs, localOnly, title: msgs.length ? titleOf(msgs) : c.title };
         });
       }
     }
@@ -212,7 +284,8 @@ function clip(text: string, budget: number): string {
  *  Code fences and markdown noise are stripped so a pasted snippet does not
  *  become a title of backticks. */
 export function titleOf(msgs: ChatMsg[]): string {
-  const first = msgs.find((m) => m.role === "user")?.text ?? "";
+  const user = msgs.find((m) => m.role === "user");
+  const first = user?.text || user?.documents?.[0]?.name || "";
   const cleaned = first
     .replace(/```[\s\S]*?```/g, " ")      // fenced code
     .replace(/`([^`]*)`/g, "$1")          // inline code, keep the text
@@ -261,7 +334,7 @@ function MsgActions(props: { m: ChatMsg; canRegen: boolean; onRegen: () => void 
         <button
           className="msgbtn"
           onClick={() => {
-            void navigator.clipboard?.writeText(text).then(
+            void copyText(text).then(
               () => { setCopied(true); setTimeout(() => setCopied(false), 1400); },
               () => {},   // clipboard denied: stay silent rather than claim success
             );
@@ -295,8 +368,9 @@ function MsgActions(props: { m: ChatMsg; canRegen: boolean; onRegen: () => void 
   );
 }
 
-function Bubble(props: {
+const Bubble = memo(function Bubble(props: {
   m: ChatMsg;
+  reply?: Reply;
   /** A reply is being generated into THIS conversation. */
   live: boolean;
   last: boolean;
@@ -312,23 +386,24 @@ function Bubble(props: {
 }) {
   const { t } = useI18n();
   const [openReasoning, setOpenReasoning] = useState(false);
+  const m = useSyncExternalStore(props.reply?.subscribe ?? noSubscription, props.reply?.snapshot ?? (() => props.m));
   // Two sources, one panel. `m.reasoning` is the coordinator's own channel
   // (thinking blocks on the wire, never mixed into the reply); splitThink is the
   // fallback for a model whose template emits <think> tags the engine's parser
   // does not claim, which leaves them inside the text. Neither is a guess about
   // what the model meant — both ARE the model's thinking, arriving two ways.
   const { reasoning: inlineReasoning, answer, thinking } = useMemo(
-    () => splitThink(props.m.text), [props.m.text]);
-  const reasoning = props.m.reasoning || inlineReasoning;
+    () => splitThink(m.text), [m.text]);
+  const reasoning = m.reasoning || inlineReasoning;
   // "Thinking…" vs "Reasoning": still live, i.e. thinking has arrived and the
   // answer has not started.
-  const stillThinking = thinking || (!!props.m.reasoning && props.live && !answer);
+  const stillThinking = thinking || (!!m.reasoning && props.live && !answer);
 
-  if (props.m.role === "user") {
+  if (m.role === "user") {
     // Thumbnails, not the originals: after a reload the originals are gone by
     // design (see ChatMsg), and showing the small copy in both cases keeps one
     // rendering path instead of two that differ only by session age.
-    const pics = props.m.thumbs ?? [];
+    const pics = m.thumbs ?? [];
     return (
       <div className="chat-msg__bubble">
         {pics.length ? (
@@ -338,11 +413,17 @@ function Bubble(props: {
             ))}
           </div>
         ) : null}
-        {props.m.text}
+        {m.documents?.map((doc, i) => (
+          <div key={i} className="chat-msg__file">
+            <bdi>{doc.name}</bdi>
+            {doc.text == null && <small>{t("chat.reattach")}</small>}
+          </div>
+        ))}
+        {m.text}
       </div>
     );
   }
-  const waiting = props.live && props.last && !props.m.text && !props.m.reasoning;
+  const waiting = props.live && props.last && !m.text && !m.reasoning;
   // Nothing is being generated yet: the request is out and the cluster has not
   // said a word, which on a coordinator that serves one request at a time
   // usually means this turn is behind another one.
@@ -363,7 +444,9 @@ function Bubble(props: {
           {openReasoning ? <div className="think__body">{reasoning}</div> : null}
         </div>
       ) : null}
-      {answer ? <Markdown text={answer} /> : null}
+      {answer && (props.live && props.last
+        ? <StreamingMarkdown text={answer} />
+        : <Markdown text={answer} />)}
       {/* On a LAN cluster prefill is minutes. Without this the bubble is blank
           the whole time and the app looks hung — which is how the read-timeout
           bug was experienced even before it errored out. */}
@@ -392,23 +475,39 @@ function Bubble(props: {
         </span>
       ) : null}
       {(waiting && !queued) || (thinking && !answer) ? <span className="chat-msg__dots">…</span> : null}
-      {props.m.error ? (
+      {m.error ? (
         <div className="chat-msg__err">
-          <span className="chat-msg__err-text">{props.m.error}</span>
+          <span className="chat-msg__err-text">{m.error}</span>
           <button
             className="linkbtn"
-            onClick={() => void navigator.clipboard?.writeText(props.m.error!).catch(() => {})}
+            onClick={() => void copyText(m.error!).catch(() => {})}
           >
             {t("chat.copyError")}
           </button>
         </div>
       ) : null}
-      {props.m.sim && props.m.text ? <span className="tryit__sim"> {t("tryit.browserNote")}</span> : null}
+      {m.sim && m.text ? <span className="tryit__sim"> {t("tryit.browserNote")}</span> : null}
     </div>
   );
+});
+
+/** Optional host-provided text transport. The host mounts a fresh Chat per
+ *  session. These conversations have no device history, local model polling,
+ *  images, application events or diagnostic persistence. */
+export interface TextSession {
+  /** Disable both the file picker and clipboard ingestion for text-only hosts. */
+  disableAttachments?: boolean;
+  send(id: string, turns: ReadonlyArray<Pick<ChatMsg, "role" | "text" | "error">>): Promise<string>;
+  cancel(id: string): Promise<void>;
 }
 
 export default function Chat(props: {
+  textSession?: TextSession;
+  service?: DeploymentStatus | null;
+  /** A host can narrow the route of a single local request. */
+  forceLocalOnly?: () => boolean;
+  vision?: boolean;
+  packageKey?: string;
   /** The top-level page currently shown. Chat deliberately stays mounted while
    *  hidden so its native stream listener and per-conversation request ids
    *  survive navigation to Cluster or Settings. */
@@ -424,8 +523,7 @@ export default function Chat(props: {
   quant: string;
   /** 0 = no limit (generate until EOS or the context runs out). */
   maxTokens: number;
-  /** Who the user is, for the avatar and the name over their turn. null when
-   *  signed out or on a local-only identity — then a neutral glyph is used. */
+  /** Supplying no display name shows the neutral glyph. */
   identity: UserIdentity | null;
   onGoCluster: () => void;
   /** Machines in the running cluster (0 when nothing is running). */
@@ -433,9 +531,9 @@ export default function Chat(props: {
   /** Display label for modelId, supplied by the caller. */
   modelLabel: string;
 }) {
-  const { t, tErr } = useI18n();
-  const [convos, setConvos] = useState<Conversation[]>(loadConversations);
-  const [activeId, setActiveId] = useState<string | null>(() => loadConversations()[0]?.id ?? null);
+  const { t, tErr, lang } = useI18n();
+  const [convos, setConvos] = useState<Conversation[]>(() => props.textSession ? [] : loadConversations());
+  const [activeId, setActiveId] = useState<string | null>(() => props.textSession ? null : loadConversations()[0]?.id ?? null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [input, setInput] = useState("");
   // Every conversation with a generation in flight, keyed by conversation id.
@@ -443,7 +541,7 @@ export default function Chat(props: {
   // and on a LAN cluster a reply is minutes — so the sidebar full of
   // conversations could be read but never used. Conversations are now
   // independent. The local engine itself stays single-request; extra
-  // conversations queue there while also trying platform overflow.
+  // conversations queue behind the active generation.
   // Within one conversation a second send is still refused (the two turns
   // would race the same transcript).
   const [liveMap, setLiveMap] = useState<Map<string, LiveGen>>(() => new Map());
@@ -462,16 +560,16 @@ export default function Chat(props: {
   // button that no longer knows what to stop. A ref updates synchronously, so
   // the second press is refused in the same tick as the first.
   //
-  // It maps conversation id -> request id rather than being a bare set of ids:
-  // stop() needs the request id SYNCHRONOUSLY, and reading that out of
-  // `liveMap` would reintroduce exactly the stale-state read this ref exists to
-  // avoid.
-  const liveRef = useRef<Map<string, string>>(new Map());
-  // Browser dev-sim only: request ids whose simulated stream has been stopped.
-  // The Tauri path cancels through the Rust registry, which the sim has no
-  // access to — and a stop button that works in one build but not the other is
-  // how the sim stops being somewhere this feature can be tested.
-  const simStopRef = useRef<Set<string>>(new Set());
+  // Stop and beforeunload need the current id and partial text synchronously.
+  const liveRef = useRef(new Map<string, Pick<LiveGen, "reqId" | "reply">>());
+  // Cover the pre-invoke window too. A stop while the event listener is
+  // registering must not launch a generation after the user has left.
+  const stopRef = useRef<Set<string>>(new Set());
+  const detach = useRef(new Map<string, () => void>());
+  const service = props.textSession ? null : serviceInstance(props.service);
+  const instance = service ? [service.jobId, service.attemptId, service.pid].join("-") : "";
+  const attached = useRef(instance);
+  const [interrupted, setInterrupted] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   // "Follow the stream." A ref, not state: every delta reads it, and it must be
@@ -480,13 +578,32 @@ export default function Chat(props: {
   // The same fact as state, for the one thing that has to re-render on it: the
   // jump-to-latest button.
   const [atBottom, setAtBottom] = useState(true);
-  const online = props.api?.status === "online";
+  const online = !!props.textSession || (props.api?.status === "online" && (!!service || !inTauri()));
+  const levels = chatEfforts(online && !props.textSession && props.packageKey
+    ? getVariant(props.modelId, props.quant, props.packageKey)?.localProfile : undefined);
+  // Revalidate the preference against the running package on every switch.
+  // A previous choice must never turn into an unsupported request.
+  const effortKey = "idletoken.chat.effort." + props.modelId;
+  const savedEffort = useMemo(() => {
+    try { return localStorage.getItem(effortKey); } catch { return null; }
+  }, [effortKey]);
+  const [efforts, setEfforts] = useState<Record<string, ChatEffort | "default">>({});
+  const effort = levels.find(v => v === (efforts[effortKey] ?? savedEffort));
+  function chooseEffort(value: string) {
+    const next = levels.find(v => v === value) ?? "default";
+    setEfforts(prev => ({ ...prev, [effortKey]: next }));
+    try {
+      if (next === "default") localStorage.removeItem(effortKey);
+      else localStorage.setItem(effortKey, next);
+    } catch { /* The choice still applies for this session. */ }
+  }
 
   // Who is actually answering. `modelOnly` stops the poll the moment the
   // coordinator has said — the model is fixed when it loads, so one answer is
   // the whole truth, and a repeating poll here would compete with generation on
   // a coordinator that serves requests serially.
-  const stats = useClusterStats(props.api ?? null, props.source ?? "engine", {
+  const stats = useClusterStats(props.textSession || !online ? null : props.api ?? null, props.source ?? "engine", {
+    instance,
     modelOnly: true,
     simModel: { id: props.modelId, label: props.modelLabel, quant: props.quant },
   });
@@ -529,7 +646,9 @@ export default function Chat(props: {
   const convosRef = useRef(convos);
   convosRef.current = convos;
   const lastWriteRef = useRef(0);
+  const historyCleared = useRef(false);
   const flushStore = useRef(() => {
+    if (props.textSession || historyCleared.current) return;
     lastWriteRef.current = Date.now();
     try {
       // Full-size images are stripped before the write, never after: they are
@@ -539,7 +658,12 @@ export default function Chat(props: {
       // shows what was sent and still replays with a picture.
       const persisted = convosRef.current.slice(0, MAX_CONVOS).map((c) => ({
         ...c,
-        msgs: c.msgs.map(({ images: _drop, ...m }) => m),
+        msgs: c.msgs.map((message, index) => {
+          const partial = index === c.msgs.length - 1 && message.role === "assistant"
+            ? liveRef.current.get(c.id)?.reply?.snapshot() : undefined;
+          const { images: _drop, documents, ...m } = partial ?? message;
+          return { ...m, documents: documents?.map(({ name }) => ({ name })) };
+        }),
       }));
       localStorage.setItem(STORE_KEY, JSON.stringify(persisted));
     } catch {
@@ -557,9 +681,14 @@ export default function Chat(props: {
   // The two ways the debounce could otherwise swallow the last few hundred
   // milliseconds: closing the window, and navigating off the chat page.
   useEffect(() => {
+    // A confirmed storage reset is followed by a reload. Do not recreate
+    // the removed history from an old debounce, stream event or unload.
+    const onReset = () => { historyCleared.current = true; };
     const onClose = () => flushStore.current();
+    window.addEventListener("idletoken:history-reset", onReset);
     window.addEventListener("beforeunload", onClose);
     return () => {
+      window.removeEventListener("idletoken:history-reset", onReset);
       window.removeEventListener("beforeunload", onClose);
       flushStore.current();
     };
@@ -580,7 +709,7 @@ export default function Chat(props: {
   // the reply finished. Following the stream is a default, not a policy.
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || !props.visible) return;
     // The check is INSIDE pin, not around the effect: the deferred pin below
     // runs a frame later, and by then the reader may have scrolled away. When
     // that pin fired anyway it scrolled to the bottom, the browser reported a
@@ -591,17 +720,27 @@ export default function Chat(props: {
       if (!stickRef.current) return;
       el.scrollTop = el.scrollHeight;
     };
-    pin();
-    // …and once more after layout settles. On the first paint of a restored
+    // During streaming one pin after layout is enough. Never force a second
+    // synchronous layout to measure every arriving text fragment.
+    if (!liveHere) pin();
+    // On the first paint of a restored
     // conversation the scroller can still be zero-height (flex sizing, web
     // fonts), so the assignment above clamps to 0 and a long thread opens at
     // its OLDEST message — the one place nobody wants to be.
     const raf = requestAnimationFrame(pin);
-    return () => cancelAnimationFrame(raf);
+    // Streaming no longer changes the parent's message list. Follow the actual
+    // height after layout, skipping chunks that fit on the current line.
+    const thread = el.firstElementChild;
+    const observer = liveHere && thread ? new ResizeObserver(pin) : null;
+    if (thread) observer?.observe(thread);
+    return () => {
+      cancelAnimationFrame(raf);
+      observer?.disconnect();
+    };
     // `liveHere`, not "anything is generating": a stream landing in a
     // conversation you are not reading changes nothing about this scroller, and
     // re-pinning on it would fight the reader for no reason.
-  }, [msgs, liveHere]);
+  }, [msgs, liveHere, props.visible]);
 
   // The scroller has zero layout size while the page is hidden. Returning to
   // Chat therefore needs one post-layout pin even when the stream finished on
@@ -654,11 +793,16 @@ export default function Chat(props: {
   /** Update the active conversation's messages, keeping it at the top of the list. */
   const setActiveMsgs = (fn: (prev: ChatMsg[]) => ChatMsg[], id: string) => {
     setConvos((cs) =>
-      cs.map((c) => (c.id === id ? { ...c, msgs: fn(c.msgs).slice(-MAX_STORED), updatedAt: Date.now() } : c))
+      cs.map((c) => {
+        if (c.id !== id) return c;
+        const next = fn(c.msgs);
+        return { ...c, msgs: next.length > MAX_STORED ? next.slice(-MAX_STORED) : next, updatedAt: Date.now() };
+      })
     );
   };
 
   const newChat = () => {
+    clearFiles();
     setInput("");
     // An empty conversation already at the top is the same thing — reuse it
     // instead of stacking blanks every time the button is pressed.
@@ -690,10 +834,11 @@ export default function Chat(props: {
     !liveRef.current.has(convoId);
 
   const send = async () => {
+    if (isReading()) return;
     const q = input.trim();
     // A picture on its own is a question ("what is this?"), so an empty box
     // with attachments still sends. Only nothing-at-all is refused.
-    if ((!q && pending.length === 0) || !online || !props.api) return;
+    if ((!q && pending.length === 0) || !online) return;
     // Sending from a fresh window creates the conversation.
     let id = activeId;
     if (!id || !convos.some((c) => c.id === id)) {
@@ -705,62 +850,59 @@ export default function Chat(props: {
     if (!canGenerate(id)) return;
     setInput("");
     const turn: ChatMsg = { role: "user", text: q };
-    if (pending.length) {
-      turn.images = pending.map((a) => a.full);
-      turn.thumbs = pending.map((a) => a.thumb);
-      setPending([]);
-      setAttachError("");
+    const pictures = pending.filter(file => file.kind === "image");
+    const documents = pending.filter(file => file.kind === "document");
+    if (pictures.length) {
+      turn.images = pictures.map(file => file.full);
+      turn.thumbs = pictures.map(file => file.thumb);
     }
+    if (documents.length) turn.documents = documents.map(({ name, text }) => ({ name, text }));
+    clearFiles();
     const history = [...(convos.find((c) => c.id === id)?.msgs ?? []), turn];
     await generate(id, history);
   };
 
-  /** Does the model being served have a vision tower?
-   *
-   *  Read from the manifest, never guessed from the id or the family: `qwen35`
-   *  covers models with and without one, and the answer is a property of the
-   *  weights we ship. False hides the attach button entirely rather than
-   *  offering one that can only ever produce an engine-side refusal. */
-  const canSeeImages = !!getManifest(props.modelId)?.mmproj;
-
-  /** Pictures staged for the next turn. Cleared by send(), so a half-composed
-   *  attachment never leaks into an unrelated conversation. */
-  const [pending, setPending] = useState<Attachment[]>([]);
-  const [attachError, setAttachError] = useState("");
-  const fileRef = useRef<HTMLInputElement | null>(null);
-
-  // Switching conversations drops anything staged but unsent. A picture picked
-  // while reading thread A, then sent from thread B, is a surprise the user did
-  // not ask for — and one they would only notice after it was sent.
+  const allowFiles = !props.textSession?.disableAttachments;
+  const canSeeImages = !props.textSession && (props.vision ?? !!getManifest(props.modelId)?.mmproj);
+  const { pending: files, reading, isReading, attachError, addFiles, removeFile, clearFiles } =
+    useChatFiles(activeId, props.modelId, canSeeImages, lang === "zh");
+  const pending = allowFiles ? files : [];
+  // A file-manager paste may land on the page before the composer has focus.
+  // Chat stays mounted while hidden. It must never collect another page's paste.
   useEffect(() => {
-    setPending([]);
-    setAttachError("");
-  }, [activeId]);
-
-  const addFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const added: Attachment[] = [];
-    const failed: string[] = [];
-    for (const f of Array.from(files)) {
-      try {
-        added.push(await attachmentFromFile(f));
-      } catch (e) {
-        // Named individually: "3 files failed" tells the user nothing about
-        // which one to replace.
-        failed.push(e instanceof Error ? e.message : String(e));
+    if (!allowFiles || !props.visible || !online || liveHere) return;
+    const paste = (event: ClipboardEvent) => {
+      const target = event.target, field = taRef.current;
+      if (event.defaultPrevented || !event.clipboardData || !field || field.disabled) return;
+      if (target !== field && target !== document.body && target !== document) {
+        if (!(target instanceof Element) || !field.closest("main.chat")?.contains(target) ||
+            target.closest("input, textarea, select, [contenteditable], [role=dialog]")) return;
       }
-    }
-    if (added.length) setPending((p) => [...p, ...added]);
-    setAttachError(failed.join("; "));
-  };
+      const files = pastedFiles(event.clipboardData);
+      if (!files.length) return;
+      event.preventDefault();
+      addFiles(files);
+      field.focus({ preventScroll: true });
+    };
+    document.addEventListener("paste", paste);
+    return () => document.removeEventListener("paste", paste);
+  }, [allowFiles, props.visible, online, liveHere, addFiles]);
+  const fileRef = useRef<HTMLInputElement | null>(null);
 
   /** Stream one assistant reply into `convoId`, whose transcript becomes
    *  `history` + the reply. Shared by send (history = old msgs + the new user
    *  turn) and regenerate (history = old msgs cut back to the last user turn) —
    *  the engine is stateless per request, so both are just "replay this list". */
   const generate = async (convoId: string, history: ChatMsg[]) => {
-    if (!canGenerate(convoId) || !online || !props.api) return;
+    if (!canGenerate(convoId) || !online) return;
     const api = props.api;
+    const localOnly = convos.some(c => c.id === convoId && c.localOnly);
+    const restricted = () => {
+      if (props.textSession) return true;
+      try { return props.forceLocalOnly?.() !== false; }
+      catch { return true; }
+    };
+    const localAtSend = restricted();
 
     // One id per generation, minted before anything else so it can be recorded
     // synchronously: it is what routes this stream's `api-chat` events back to
@@ -769,9 +911,13 @@ export default function Chat(props: {
     // conversations' deltas land in one bubble), and what api_chat_cancel
     // takes. In the browser sim it is only a cancellation handle.
     const reqId = `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    liveRef.current.set(convoId, reqId);
+    const reply = !props.textSession && inTauri() && api ? createReply() : undefined;
+    liveRef.current.set(convoId, { reqId, reply });
+    setInterrupted(false);
+    const superseded = () => !props.textSession &&
+      (attached.current !== instance || liveRef.current.get(convoId)?.reqId !== reqId);
     // Starts in "waiting": the request is out and the cluster has said nothing.
-    setLiveMap((m) => new Map(m).set(convoId, { reqId, phase: "waiting", prefill: null, startedAt: Date.now() }));
+    setLiveMap((m) => new Map(m).set(convoId, { reqId, reply, phase: "waiting", prefill: null, startedAt: Date.now() }));
     /** Move this conversation's generation on. A no-op once it has ended —
      *  a late event from a stream we already cleaned up must not resurrect it. */
     const setPhase = (phase: LiveGen["phase"], prefill: LiveGen["prefill"]) =>
@@ -791,8 +937,9 @@ export default function Chat(props: {
         c.id === convoId
           ? {
               ...c,
+              localOnly: localOnly || undefined,
               title: c.title || titleOf(history),
-              msgs: [...history, { role: "assistant" as const, text: "", sim: !inTauri() }].slice(-MAX_STORED),
+              msgs: [...history, { role: "assistant" as const, text: "", sim: !props.textSession && !inTauri() }].slice(-MAX_STORED),
               updatedAt: Date.now(),
             }
           : c
@@ -801,9 +948,17 @@ export default function Chat(props: {
 
     let completed = false;
     try {
-      if (inTauri()) {
+      if (props.textSession) {
+        const text = await props.textSession.send(reqId, history.map(m => ({
+          role: m.role, text: allowFiles ? withDocuments(m) : m.text, error: m.error,
+        })));
+        if (!stopRef.current.has(reqId)) {
+          setActiveMsgs((m) => [...m.slice(0, -1), { role: "assistant", text }], convoId);
+        }
+      } else if (reply && api) {
         const { listen } = await import("@tauri-apps/api/event");
         const { invoke } = await import("@tauri-apps/api/core");
+        if (!service || superseded() || stopRef.current.has(reqId)) return;
         // Failed turns are not conversation: sending an assistant message that
         // never happened (or is half a sentence) asks the model to continue
         // from a reply it never gave.
@@ -824,7 +979,8 @@ export default function Chat(props: {
               if (m.text) blocks.push({ type: "text", text: m.text });
               return { role: m.role, content: blocks };
             }
-            if (!pics.length) return { role: m.role, content: m.text };
+            const content = withDocuments(m);
+            if (!pics.length) return { role: m.role, content };
             const blocks: unknown[] = [];
             for (const url of pics) {
               const parts = splitDataUrl(url);
@@ -832,19 +988,30 @@ export default function Chat(props: {
                 ? { type: "image", source: { type: "base64", media_type: parts.mediaType, data: parts.data } }
                 : { type: "image", source: { type: "url", url } });
             }
-            if (m.text) blocks.push({ type: "text", text: m.text });
+            if (content) blocks.push({ type: "text", text: content });
             return { role: m.role, content: blocks };
           });
         const t0 = performance.now();
         let tFirst = 0;
         let nDeltas = 0;
         let lastPrefill: { done: number; total: number; reused: number } | null = null;
-        let lastUsage: { promptTokens: number; cachedTokens: number; cacheHit: boolean } | null = null;
+        type Usage = { promptTokens: number; cachedTokens: number; cacheHit: boolean; prefillTps?: number; decodeTps?: number; outputTokens?: number };
+        let lastUsage: Usage | null = null;
         await new Promise<void>((resolve, reject) => {
           let un: (() => void) | null = null;
-          listen<{ id: string; kind: string; text?: string; message?: string; done?: number; total?: number; reused?: number; promptTokens?: number; cachedTokens?: number; cacheHit?: boolean }>("api-chat", (ev) => {
+          detach.current.set(reqId, () => { un?.(); resolve(); });
+          listen<{ id: string; kind: string; cancelled?: boolean; text?: string; message?: string;
+            done?: number; total?: number; reused?: number; promptTokens?: number; cachedTokens?: number;
+            fragments?: number; cacheHit?: boolean; prefillTps?: number | null; decodeTps?: number | null; outputTokens?: number | null }>("api-chat", (ev) => {
             const p = ev.payload;
-            if (p.id !== reqId) return;
+            if (p.id !== reqId || superseded()) return;
+            if (stopRef.current.has(reqId)) {
+              if (p.kind === "done" || p.kind === "error") {
+                un?.();
+                resolve();
+              }
+              return;
+            }
             if (p.kind === "progress") {
               lastPrefill = { done: p.done ?? 0, total: p.total ?? 0, reused: p.reused ?? 0 };
               setPhase("prefill", lastPrefill);
@@ -854,32 +1021,25 @@ export default function Chat(props: {
                 promptTokens: p.promptTokens ?? 0,
                 cachedTokens: p.cachedTokens ?? 0,
                 cacheHit: p.cacheHit ?? ((p.cachedTokens ?? 0) > 0),
+                prefillTps: p.prefillTps ?? undefined,
+                decodeTps: p.decodeTps ?? undefined,
+                outputTokens: p.outputTokens ?? undefined,
               };
             }
-            // Thinking and answer are two channels of the same generation, so
-            // both count as "the cluster started generating" and both count as
-            // output tokens — the model spent them either way, and a tok/s
-            // figure that ignored the thinking pass would divide real tokens by
-            // a time that includes it.
+            // Either channel starts the visible reply. Deltas only approximate
+            // the output count. Their arrival times never determine decode speed.
             if ((p.kind === "delta" || p.kind === "reasoning") && p.text) {
               if (nDeltas === 0) {
                 tFirst = performance.now();
                 setPhase("streaming", null); // prefill is over the moment real output arrives
               }
-              nDeltas++;
-              const toReasoning = p.kind === "reasoning";
-              setActiveMsgs((m) => {
-                const out = [...m];
-                const prev = out[out.length - 1];
-                out[out.length - 1] = toReasoning
-                  ? { ...prev, reasoning: (prev.reasoning ?? "") + p.text }
-                  : { ...prev, text: prev.text + p.text };
-                return out;
-              }, convoId);
+              nDeltas += p.fragments ?? 1;
+              reply.append(p.kind, p.text);
+              if (Date.now() - lastWriteRef.current >= STORE_MAX_WAIT_MS) flushStore.current();
             }
             if (p.kind === "done") {
               un?.();
-              if (nDeltas > 0) {
+              if (nDeltas > 0 && !p.cancelled) {
                 const promptTokens = lastUsage?.promptTokens || lastPrefill?.total;
                 const reused = lastUsage
                   ? (lastUsage.cacheHit ? lastUsage.cachedTokens : 0)
@@ -887,7 +1047,10 @@ export default function Chat(props: {
                 const stats = {
                   ttftMs: tFirst - t0,
                   totalMs: performance.now() - t0,
-                  tokens: nDeltas,
+                  tokens: lastUsage?.outputTokens ?? nDeltas,
+                  counted: lastUsage?.outputTokens != null,
+                  prefillTps: lastUsage?.prefillTps,
+                  decodeTps: lastUsage?.decodeTps,
                   reused,
                   promptTokens,
                 };
@@ -897,7 +1060,7 @@ export default function Chat(props: {
                   return out;
                 }, convoId);
               }
-              completed = true;
+              completed = !p.cancelled;
               resolve();
             }
             if (p.kind === "error") {
@@ -906,18 +1069,29 @@ export default function Chat(props: {
             }
           }).then((u) => {
             un = u;
+            if (superseded() || stopRef.current.has(reqId)) {
+              u();
+              resolve();
+              return;
+            }
             invoke("api_chat_stream", {
               id: reqId,
+              service,
               baseUrl: api.baseUrl,
               messages: wire,
               token: props.apiToken,
               model: props.modelId,
               maxTokens: props.maxTokens,
+              reasoningEffort: effort,
+              localOnly,
+              // A late answer may narrow the original route. Never widen
+              // it while setting up the event listener or retry it silently.
+              forceLocalOnly: localAtSend || restricted(),
             }).catch((e) => {
               un?.();
               reject(e as Error);
             });
-          });
+          }).catch(reject);
         });
       } else {
         // Browser dev build: simulated streaming echo, clearly labeled per-message.
@@ -935,7 +1109,7 @@ export default function Chat(props: {
         const stream = async (s: string, channel: "reasoning" | "text") => {
           for (const ch of s.split("")) {
             await new Promise((ok) => setTimeout(ok, 30));
-            if (simStopRef.current.has(reqId)) return false;
+            if (stopRef.current.has(reqId)) return false;
             if (first) {
               first = false;
               setPhase("streaming", null);
@@ -954,6 +1128,7 @@ export default function Chat(props: {
         if (await stream(think, "reasoning")) await stream(reply, "text");
       }
     } catch (e) {
+      if (superseded() || (props.textSession && stopRef.current.has(reqId))) return;
       const raw = String((e as Error)?.message ?? e);
       // Client-authored errors (the "[CODE] detail" convention, e.g. the two
       // stream timeouts) render localized; engine verbatim text passes through.
@@ -961,17 +1136,17 @@ export default function Chat(props: {
       // Mark the turn as failed and KEEP it, partial text and all. It used to be
       // deleted, which threw away both the evidence and the fact that anything
       // had been attempted.
-      let partial = false;
+      let partial = !!reply?.snapshot().text;
       setActiveMsgs((m) => {
         const out = [...m];
         const last = out[out.length - 1];
         if (last?.role === "assistant") {
-          partial = !!last.text;
+          partial ||= !!last.text;
           out[out.length - 1] = { ...last, error: msg };
         }
         return out;
       }, convoId);
-      recordProblem({
+      if (!props.textSession) recordProblem({
         at: new Date().toISOString(),
         kind: "chat",
         // The raw (English, code-prefixed) form: the problem log is a
@@ -988,10 +1163,12 @@ export default function Chat(props: {
         },
       });
     } finally {
-      // A local completion may have used platform overflow. Refreshing the
-      // ephemeral balance is harmless for local-only work and avoids teaching
-      // the webview any provider/routing detail.
-      if (completed) window.dispatchEvent(new CustomEvent("idletoken:platform-request-complete"));
+      // Notify the enclosing app when a normal generation finishes.
+      if (props.textSession && stopRef.current.has(reqId)) {
+        setActiveMsgs((m) => m[m.length - 1]?.role === "assistant" && !m[m.length - 1]?.text ? m.slice(0, -1) : m, convoId);
+      }
+      if (completed && !localOnly && !superseded())
+        window.dispatchEvent(new CustomEvent("idletoken:local-request-complete"));
       // MUST be `finally`. This used to be straight-line code after the
       // try/catch, so anything that threw on the way out — including inside the
       // catch block itself — skipped it and left the guard stuck at "running".
@@ -1003,6 +1180,8 @@ export default function Chat(props: {
       // It clears ONLY this conversation's row. Clearing the lot — which the
       // single-flag version effectively did — would strand every other stream:
       // still running in Rust, no longer stoppable from here.
+      stopRef.current.delete(reqId);
+      detach.current.delete(reqId);
       clearLive(convoId, reqId);
     }
   };
@@ -1014,9 +1193,18 @@ export default function Chat(props: {
    *  conversation has already replaced — a stop pressed just as the previous
    *  run ended would otherwise wipe the new one's state. */
   const clearLive = (convoId: string, reqId?: string) => {
-    if (reqId && liveRef.current.get(convoId) !== reqId) return;
+    const running = liveRef.current.get(convoId);
+    if (reqId && running?.reqId !== reqId) return;
+    // Commit once on completion, failure or stop. Keep any stats or error
+    // already attached to the placeholder by the terminal event.
+    const final = running?.reply?.snapshot();
+    if (final) {
+      setActiveMsgs((msgs) => {
+        const last = msgs[msgs.length - 1];
+        return last?.role === "assistant" ? [...msgs.slice(0, -1), { ...last, ...final }] : msgs;
+      }, convoId);
+    }
     liveRef.current.delete(convoId);
-    if (reqId) simStopRef.current.delete(reqId);
     setLiveMap((m) => {
       if (!m.has(convoId)) return m;
       const next = new Map(m);
@@ -1025,13 +1213,43 @@ export default function Chat(props: {
     });
   };
 
+  // A replacement may be ready between two polls at the very same address.
+  // Retain local history and unsent text, but start with a clean conversation
+  // so pending requests and earlier turns cannot silently reach the new run.
+  useLayoutEffect(() => {
+    if (props.textSession || attached.current === instance) return;
+    const previous = attached.current;
+    attached.current = instance;
+    if (!previous) return;
+    if (liveRef.current.size) setInterrupted(true);
+    for (const [id, { reqId }] of liveRef.current) {
+      stopRef.current.add(reqId);
+      detach.current.get(reqId)?.();
+      clearLive(id, reqId);
+      setActiveMsgs(messages => {
+        const last = messages[messages.length - 1];
+        if (last?.role !== "assistant") return messages;
+        return [...messages.slice(0, -1), { ...last, error: lang === "zh"
+          ? "服务已中断，本次请求未重发。" : "Service interrupted. This request was not resent." }];
+      }, id);
+      if (inTauri()) void import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke("api_chat_cancel", { id: reqId })).catch(() => {});
+    }
+    setActiveId(null);
+  }, [instance, props.textSession, lang]);
+
   /** Stop one conversation's generation, keeping whatever has already streamed
    *  in. Every other conversation's stream is untouched: cancellation is keyed
    *  by request id all the way down to the Rust registry, which holds one
    *  cancel flag per id and drops only that stream's socket. */
   const stop = async (convoId: string) => {
-    const reqId = liveRef.current.get(convoId);
+    const reqId = liveRef.current.get(convoId)?.reqId;
     if (reqId) {
+      stopRef.current.add(reqId);
+      if (props.textSession) {
+        await props.textSession.cancel(reqId).catch(() => stopRef.current.delete(reqId));
+        return;
+      }
       if (inTauri()) {
         const { invoke } = await import("@tauri-apps/api/core");
         // api_chat_cancel answers whether it FOUND a stream to cancel. The answer
@@ -1042,7 +1260,6 @@ export default function Chat(props: {
       } else {
         // Browser sim: its loop checks this set between characters and then
         // falls into the same finally.
-        simStopRef.current.add(reqId);
         return;
       }
     }
@@ -1050,7 +1267,7 @@ export default function Chat(props: {
     // view is showing a generation that is not running. Recovering the state is
     // the only useful thing left — a stop button that provably does nothing is
     // worse than no button, because the user keeps pressing it.
-    clearLive(convoId);
+    clearLive(convoId, reqId);
   };
 
   /** Re-run the last exchange: cut the trailing assistant turn (reply, error,
@@ -1059,7 +1276,7 @@ export default function Chat(props: {
    *  reply costs minutes, and someone regenerating has already judged it. */
   const regen = async () => {
     const cur = convos.find((c) => c.id === activeId);
-    if (!cur || !canGenerate(cur.id) || !online || !props.api) return;
+    if (!cur || !canGenerate(cur.id) || !online) return;
     let end = cur.msgs.length;
     while (end > 0 && cur.msgs[end - 1].role === "assistant") end--;
     if (end === 0) return; // nothing but assistant turns: no prompt to replay
@@ -1096,8 +1313,7 @@ export default function Chat(props: {
           {convos.length === 0 ? <p className="chatbar__empty">{t("chat.noConvos")}</p> : null}
           {convos.map((c) => {
             const gen = liveMap.get(c.id) ?? null;
-            // A queued turn gets a still dot, a running one a pulsing dot.
-            // Same rule as the bubble: motion means something is happening.
+            // Hollow while queued, solid while generating.
             const label = gen?.phase === "waiting" ? t("chat.queued") : t("chat.generating");
             return (
             <div key={c.id} className={`chatbar__item${c.id === activeId ? " is-on" : ""}`}>
@@ -1126,7 +1342,7 @@ export default function Chat(props: {
                 aria-label={t("chat.delete")}
                 title={t("chat.delete")}
               >
-                ✕
+                <CloseIcon />
               </button>
             </div>
             );
@@ -1170,8 +1386,12 @@ export default function Chat(props: {
             {shownModel.quant ? <span className="modelchip__quant">{fmtQuant(shownModel.quant)}</span> : null}
           </div>
         </div>
-        <div className="chat__scroll" ref={scrollRef} onScroll={onScroll}>
+        <div className={liveHere ? "chat__scroll is-streaming" : "chat__scroll"} ref={scrollRef} onScroll={onScroll}>
           <div className="chat__thread">
+            {interrupted && !active && <p role="status" className="setup-local">{lang === "zh"
+              ? "服务已中断，之前的请求未重发。可在历史对话中手动重试。"
+              : "Service interrupted. No request was resent. Open a previous chat to retry."}</p>}
+            {active?.localOnly && <p className="setup-local">{lang === "zh" ? "此对话仅在本地运行" : "This conversation runs locally"}</p>}
             {msgs.map((m, i) => (
               <div key={i} className={`chat-msg chat-msg--${m.role}${i === msgs.length - 1 ? " chat-msg--tail" : ""}`}>
                 {m.role === "user"
@@ -1183,39 +1403,14 @@ export default function Chat(props: {
                   </div>
                   <Bubble
                     m={m}
+                    reply={props.visible && i === msgs.length - 1 ? here?.reply : undefined}
                     live={liveHere}
                     last={i === msgs.length - 1}
                     phase={here?.phase ?? null}
                     behind={othersStarted}
                     prefill={here?.prefill ?? null}
                   />
-                  {m.stats ? (
-                    <div className="chat-msg__stats">
-                      {t("tryit.stats", {
-                        ttft: (m.stats.ttftMs / 1000).toFixed(1),
-                        n: m.stats.tokens,
-                        rate:
-                          m.stats.totalMs > m.stats.ttftMs && m.stats.tokens > 1
-                            ? (((m.stats.tokens - 1) * 1000) / (m.stats.totalMs - m.stats.ttftMs)).toFixed(1)
-                            : "—",
-                      })}
-                      {/* The cache verdict, per reply. TTFT climbing turn over
-                          turn is expected even on a hit (attention spans more
-                          history each time), so the counter is the thing that
-                          actually answers "is the cache working" — not the clock. */}
-                      {m.stats.promptTokens ? (
-                        <span className={m.stats.reused ? "chat-msg__kv" : "chat-msg__kv chat-msg__kv--miss"}>
-                          {" · "}
-                          {m.stats.reused
-                            ? t("chat.kvHit", {
-                                reused: m.stats.reused,
-                                total: m.stats.promptTokens,
-                              })
-                            : t("chat.kvMiss", { total: m.stats.promptTokens })}
-                        </span>
-                      ) : null}
-                    </div>
-                  ) : null}
+                  {m.stats && <ReplyStats stats={m.stats} />}
                   {/* Actions only once the turn is settled — while text is
                       still streaming into it, copy would take half a reply.
                       Regenerate lives on the last message only: re-running an
@@ -1260,60 +1455,58 @@ export default function Chat(props: {
           </div>
         ) : (
         <div className="chat__composer">
-          {/* Staged pictures live ABOVE the box, not inside it: the box grows
-              with the text and a thumbnail row inside would fight it. */}
-          {pending.length > 0 || attachError ? (
-            <div className="composer__attachments">
-              {pending.map((a, i) => (
-                <span className="composer__thumb" key={`${a.name}-${i}`} title={a.name}>
-                  <img src={a.thumb} alt={a.name} />
-                  <button
-                    className="composer__thumbx"
-                    onClick={() => setPending((p) => p.filter((_, j) => j !== i))}
+          {allowFiles && (pending.length > 0 || reading || attachError) ? (
+            <div className="composer__attachments" aria-live="polite">
+              {pending.map((file, i) => (
+                <span className={file.kind === "image" ? "composer__thumb" : "composer__file"}
+                    key={i} title={file.name}>
+                  {file.kind === "image" ? <img src={file.thumb} alt={file.name} /> : <>
+                    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none"
+                         stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M13 3H5v18h14V9zm0 0v6h6M9 13h6m-6 4h4"/>
+                    </svg>
+                    <bdi>{file.name}</bdi>
+                  </>}
+                  <button type="button" className="composer__thumbx"
+                    onClick={() => removeFile(i)}
                     title={t("chat.attachRemove")}
-                    aria-label={t("chat.attachRemove")}
-                  >
-                    ×
-                  </button>
+                    aria-label={t("chat.attachRemove") + " " + file.name}>×</button>
                 </span>
               ))}
-              {attachError ? (
-                <span className="composer__attacherr">{attachError}</span>
-              ) : null}
+              {reading && <small>{t("chat.reading")}</small>}
+              {attachError && <span className="composer__attacherr" role="alert">{attachError}</span>}
             </div>
           ) : null}
           <div className="composer">
-            {canSeeImages ? (
-              <>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
-                  multiple
-                  hidden
-                  onChange={(e) => {
-                    void addFiles(e.target.files);
-                    // Reset so picking the SAME file twice in a row still fires
-                    // change — otherwise the second attempt looks like a dead
-                    // button.
-                    e.target.value = "";
-                  }}
-                />
-                <button
-                  className="composer__btn composer__btn--attach"
-                  disabled={liveHere}
-                  onClick={() => fileRef.current?.click()}
-                  title={t("chat.attach")}
-                  aria-label={t("chat.attach")}
-                >
-                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                    <path d="M21 11.5l-8.6 8.6a5 5 0 0 1-7-7l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l8-8"
-                          fill="none" stroke="currentColor" strokeWidth="2"
-                          strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                </button>
-              </>
-            ) : null}
+            {allowFiles && <>
+              <input
+                ref={fileRef}
+                type="file"
+                accept={canSeeImages ? fileAccept + "," + pictureAccept : fileAccept}
+                multiple
+                hidden
+                onChange={(e) => {
+                  addFiles(Array.from(e.target.files ?? []));
+                  // Reset so picking the SAME file twice in a row still fires
+                  // change — otherwise the second attempt looks like a dead
+                  // button.
+                  e.target.value = "";
+                }}
+              />
+              <button
+                className="composer__btn composer__btn--attach"
+                disabled={liveHere}
+                onClick={() => fileRef.current?.click()}
+                title={t("chat.attach")}
+                aria-label={t("chat.attach")}
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                  <path d="M21 11.5l-8.6 8.6a5 5 0 0 1-7-7l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l8-8"
+                        fill="none" stroke="currentColor" strokeWidth="2"
+                        strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </button>
+            </>}
             <textarea
               ref={taRef}
               className="composer__input"
@@ -1336,6 +1529,22 @@ export default function Chat(props: {
                 }
               }}
             />
+            {levels.length > 0 && (
+              <label className="composer__effort" data-explicit={!!effort}
+                     title={t("chat.effort")}>
+                <span aria-hidden="true">{t("chat.effortShort")}</span>
+                <strong aria-hidden="true">{t(`chat.effort.${effort ?? "default"}`)}</strong>
+                <select aria-label={t("chat.effort")} value={effort ?? "default"}
+                        disabled={liveHere} onChange={e => chooseEffort(e.target.value)}>
+                  <option value="default">{t("chat.effort.default")}</option>
+                  {levels.map(v => <option key={v} value={v}>{t(`chat.effort.${v}`)}</option>)}
+                </select>
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path d="m4 6 4 4 4-4" fill="none" stroke="currentColor"
+                        strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </label>
+            )}
             {/* Stop belongs to the conversation being generated. Showing it
                 while reading a different thread would offer to cancel
                 something not on screen. */}
@@ -1355,7 +1564,7 @@ export default function Chat(props: {
             ) : (
               <button
                 className="composer__btn"
-                disabled={!input.trim() && pending.length === 0}
+                disabled={reading || (!input.trim() && pending.length === 0)}
                 onClick={() => send()}
                 title={t("tryit.send")}
                 aria-label={t("tryit.send")}

@@ -1,229 +1,107 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-    <img src="docs/images/logo.svg" alt="IdleToken" width="380">
+    <img src="docs/images/logo.svg" alt="IdleToken" width="320">
   </picture>
 </p>
 
-<h1 align="center">分享你的空闲 Token。</h1>
+[English](README.md) · [使用指南](#desktop-guide) · [源码构建](docs/local-source-build.md) · [安全说明](SECURITY.md) · [项目网站](https://idletoken.ai)
 
-<p align="center">
-  本地运行大模型，闲时分享给别人，忙时调用别人的。
-</p>
+# IdleToken · 用自己的电脑聊天和写代码
 
-<p align="center">
-  <a href="https://github.com/idletoken/IdleToken/releases">⬇️ 下载客户端</a>
-  · <a href="https://idletoken.ai">🏠 项目主页</a>
-  · <a href="README.md">🌐 English</a>
-</p>
+启动一个模型后，桌面聊天、编程智能体和常用软件就能在这台电脑上共用它。**本机推理无需登录。**
 
----
-
-## ✨ 为什么做 IdleToken
-
-智能体对算力的需求天然有峰谷。平时只有一两个推理任务在运行；遇到复杂任务时，多个智能体同时工作，短时间内发出大量推理请求。
-
-设备的使用也有自己的峰谷：用户离开或夜间不用时闲置吃灰，用户需要时又经常不够用（如同时开启多个应用还要部署大模型）。
-
-IdleToken 想做的，就是把这些错开的峰谷连接起来：让闲置的机器，为正处于算力高峰的智能体提供算力。
-
-<table>
-<tr>
-<td width="50%" align="center">
-<img src="docs/images/why-idle.svg" alt="空闲 GPU 分享富余算力" width="320"><br>
-<strong>🌿 机器空闲时</strong><br>
-<sub>把富余算力分享给别人。</sub>
-</td>
-<td width="50%" align="center">
-<img src="docs/images/why-busy.svg" alt="繁忙机器请求其他机器协助" width="320"><br>
-<strong>⚡ 机器繁忙时</strong><br>
-<sub>请求别人完成排队中的任务。</sub>
-</td>
-</tr>
-</table>
-
-我们使用“火花”来结算 Token。
-
-## 💬 加入社区
-
-加入 IdleToken Discord，交流使用与开发。
-
-[![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5%E7%A4%BE%E5%8C%BA-5865F2?logo=discord&logoColor=white)](https://discord.gg/XbaWCH4t2J)
-
-## 🚀 两种开始方式
-
-> 📖 **第一次用？[手把手使用教程](docs/user-guide.zh-CN.md)配了截图，从头走一遍**——
-> 安装、注册、跑通第一个模型、多机组网、分享算力、接 Claude Code。
-
-### 🖥️ 部署并分享自己的模型
-
-1. [下载并安装客户端](https://github.com/idletoken/IdleToken/releases)。
-2. 启动客户端，下载并部署模型。
-3. 打开“外援”按钮，请求别人完成本地排队的任务。
-4. 打开“共享”按钮，帮助别人完成任务。
-
-### ☁️ 调用别人分享的模型
-
-如果你不想自己部署，例如希望在手机、平板或没有受支持 GPU 的电脑上使用 IdleToken，可以直接调用别人分享的模型。
-
-1. 在 [idletoken.ai](https://idletoken.ai/register) 注册账号。
-2. 在账户中创建 API 密钥。
-3. 使用 API 调用别人分享的模型。
-
-## 🔌 接入第三方
-
-- **连接自己部署的模型：** `http://127.0.0.1:8000`。模型启动后，即可通过这个本机地址接入。
-- **调用别人分享的模型：** `https://api.idletoken.ai`。登录后，点击右上角用户头像，进入「火花」→「API 密钥」，点击「新建密钥」。
-
-### 接入 DeepSeek Harness
-
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）通过自定义服务商接入 IdleToken。在 `$DSH_HOME/settings.yaml`（默认为 `~/.dsh/settings.yaml`）中添加以下配置，将 `MODEL_ID` 替换为 `GET /v1/models` 返回的模型 ID：
-
-```yaml
-llm-pi-ai:
-  providers:
-    idletoken:
-      api: openai-completions
-      baseURL: https://api.idletoken.ai/v1
-      apiKeyEnv: IDLETOKEN_API_KEY
-      models:
-        - id: MODEL_ID
-```
-
-```sh
-export IDLETOKEN_API_KEY='sk-idletoken-********************************'
-npx @deepseek-ai/dsh web
-```
-
-Web 界面默认打开 `http://127.0.0.1:3080`，在 `idletoken` 服务商下选择模型即可。手动添加的
-模型默认按纯文本处理，视觉模型需要在其 `id` 旁补一行 `input: [text, image]`。
-
-### 接入 OpenCode
-
-在项目根目录创建 `opencode.json`，将 `MODEL_ID` 替换为 `GET /v1/models` 返回的模型 ID：
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "model": "idletoken/MODEL_ID",
-  "provider": {
-    "idletoken": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "IdleToken",
-      "options": {
-        "baseURL": "https://api.idletoken.ai/v1",
-        "apiKey": "{env:IDLETOKEN_API_KEY}"
-      },
-      "models": {
-        "MODEL_ID": {
-          "name": "IdleToken"
-        }
-      }
-    }
-  }
-}
-```
-
-```sh
-export IDLETOKEN_API_KEY='sk-idletoken-********************************'
-opencode
-```
-
-## 🧠 模型
-
-[当前支持的模型列表](models/)
-
-需要其它模型？欢迎[提交 issue](https://github.com/idletoken/IdleToken/issues)。
-
-## 💻 硬件
-
-在本机部署模型的最低配置：
-
-| 平台 | 最低配置 |
+| 你想做什么 | 从这里开始 |
 | --- | --- |
-| **Windows 10/11 · Linux x86_64/arm64** | NVIDIA 显卡，RTX 20 系（Turing，计算能力 7.5）及以后，显存 8 GB，并安装当前 NVIDIA 驱动。当前 Linux 安装包要求 glibc 2.35。 |
-| **macOS** | Apple Silicon Mac，统一内存 16 GB。 |
+| 直接安装使用 | 在[官方发行页](https://github.com/idletoken/IdleToken/releases/latest)的 **Assets** 下[按系统选安装包](#选择安装文件)。完整个人版含账号、共享和付费外援 |
+| 自己编译本机客户端 | 按[源码构建步骤](#自己编译本机客户端)启动聊天和本机 API，无需平台账号、后台或私有仓库 |
+| 连接常用软件 | 从运行中的服务[复制给智能体](#接入常用软件)，也可以手动填写地址和模型 ID |
+| 沿用旧版模型和设置 | 保留原模型目录，参考[升级和排障](#升级和排障) |
 
-## 🖧 联机
+> 这里介绍的是 `main` 分支。发行页的最新安装包可能仍是上一代客户端，请以该版本的发行说明为准。[上一代源码](https://github.com/idletoken/IdleToken/tree/legacy/desktop-before-2026-12-31)保留供旧版用户查阅。
 
-我们的客户端支持将多台设备联机组网部署大模型，方法如下：
+## 启动服务
 
-1. 在所有参与计算的机器上安装同一版本的 IdleToken，并确保它们可以通过局域网互相直连。
-2. 每台机器选择相同的模型、量化精度和上下文，并完成模型参数下载。
-3. 在一台机器上创建集群，其余机器登录同一账号或使用验证码加入。
-4. 所有节点显示就绪后，由创建者选择联机并启动。IdleToken 会探测各节点资源并自动分配模型层。
+1. 打开「本机 AI」。按流量计费时，请等预计下载量显示后再决定是否启动。用量未知时直接启动，可能下载数十 GB。
+2. 点击一次「启动服务」。客户端检查硬件、推荐模型、匹配后端和参数，下载并校验缺少的文件，然后启动服务。准备过程中可以查看进度或取消。已验证的文件和可用断点会保留。
+3. 就绪后点击「开始聊天」，发送一条短消息。想自己选模型、精度、上下文或资源上限时，先停止服务再展开「自定义配置」。手动选择无法运行时，客户端会说明限制。
 
----
+内置目录保留 Qwen4-35B-A3B、Muse Glimmer 1.5 30B、Qwen3.8-Flash-Next 和 DeepSeek V4.1 Flash 1214。首批后端为 Basalt 和 Strata，适配 Windows、Linux 上的部分 NVIDIA 设备和搭载 Apple 芯片的 Mac。具体能运行什么，取决于模型包、驱动、对应后端构建和可用资源。
 
-## 🛠️ 从源码构建
+## 自己编译本机客户端
 
-### 前置依赖
-
-- Git、CMake、Node.js 18+、pnpm、Rust 1.77+
-- [Tauri v2 系统依赖](https://tauri.app/start/prerequisites/)
-- Linux：C 编译器、对应架构的 CUDA Toolkit、pkg-config、libcurl 开发包（7.68+，带 TLS 与异步 DNS）、GLib 2.72+、Duktape 2.7 和 CA 证书
-- macOS：Apple Silicon Mac 与 Xcode Command Line Tools
-- Windows：Visual Studio 2022 Build Tools（Desktop development with C++）、Windows SDK、CUDA Toolkit 12.8（含 Visual Studio Integration）以及提供 `gcc`、`windres` 的 WinLibs/MinGW
-
-桌面客户端的账户操作、平台 agent 与 coordinator overflow 共用同一套传输。公网 API 连接保留 HTTPS，并遵循机器的 HTTP/SOCKS 代理及 PAC 配置。Windows 构建会下载固定版本的静态 curl，使用 Windows 证书库；macOS 使用系统 libcurl。代理失败会明确报错，不会静默改为直连；本机推理绕过代理。Linux 安装包自带固定版本的私有 libproxy，不要求升级发行版的同名库。源码构建可用 `scripts/build_platform_proxy_linux.sh` 准备同一解析器；Debian/Ubuntu 构建依赖包括 `libcurl4-openssl-dev`、`libglib2.0-dev`、`duktape-dev`、`gsettings-desktop-schemas-dev`、`pkg-config`、`meson`、`ninja-build`、`patchelf`、`curl` 与 `ca-certificates`。原生代理解析放在有时间上限的子进程中，PAC 卡死不会永久占满调用端资源。设置环境变量 `CURL_CA_BUNDLE` 会覆盖所有平台连接使用的证书库；留空则使用系统证书库。
-
-### 获取源码
+先按[构建说明](docs/local-source-build.md#prerequisites)备齐对应平台的工具链，再从公开源码根目录执行以下命令。Windows 请将 `python3` 换成 `python`。
 
 ```sh
-git clone https://github.com/idletoken/IdleToken.git
-cd IdleToken
+python3 -B scripts/build_local.py test
+python3 -B scripts/build_local.py build
+python3 -B scripts/build_local.py seed
+python3 -B scripts/build_local.py run
 ```
 
-### Linux
+首次编译可能需要下载依赖和固定版本的后端源码。`seed` 用于校验并导入刚编好的推理组件。模型单独准备。已有权重时，先在「设置」选择原模型目录。回到「本机服务」启动后，桌面会复用校验通过的文件。
 
-```sh
-./scripts/build_llamacpp.sh
-make all IDLETOKEN_PLATFORM_VERIFY_KEY_B64="$(tr -d '\r\n' < scripts/platform-verify-key.b64)"
-make -f Makefile.platform
-./scripts/build_client_release.sh
-```
+## 哪些部分开源
 
-安装包位于 `client/src-tauri/target/release/bundle/deb/` 和
-`client/src-tauri/target/release/bundle/rpm/`。其他 Linux 发行版可以基于开源代码自行适配，
-但这些包不属于官方发布资产。
+本机推理核心采用 [Apache-2.0](LICENSE) 许可，可独立编译运行。公开范围包括设备检测、[选型](client/local-engine/selection.md)、模型与后端管理、推理优化、聊天、应用接入和两种本机 API 协议。它与官方客户端共用本机推理代码和经过审核的配置。
 
-### macOS
+官方面向每个支持的平台只提供一种完整个人版安装包，另含专有的账号、算力共享、外援、平台通信和结算模块。共享与外援各自授权。企业版独立构建。公开源码生成可运行的本机应用，不另行发布安装包。公开提交仅对应开源部分。
 
-```sh
-./scripts/build_llamacpp.sh
-./scripts/package_client_mac.sh
-```
+[第三方声明](NOTICE) · [反馈问题](https://github.com/idletoken/IdleToken/issues) · [用户社区](https://discord.gg/XbaWCH4t2J)
 
-安装包位于 `client/src-tauri/target/release/bundle/dmg/`。
+模型权重和原生依赖各自适用上游条款。重新分发前请核对相关许可。反馈问题时请提供操作系统、设备类型和错误码，并移除个人路径、提示词和凭据。
 
-### Windows
+<a id="desktop-guide" name="desktop-guide"></a>
 
-在 x64 Native Tools Command Prompt 中执行：
+## 个人版使用指南
 
-```bat
-scripts\build_llamacpp_win.bat
-cd client
-pnpm install
-pnpm build:release
-cd ..
-scripts\build_client_release.bat
-```
+[English guide](docs/user-guide.md)
 
-安装包位于 `client\src-tauri\target\release\bundle\nsis\`。
+### 选择安装文件
 
-若构建工具不在默认位置，可设置 `IDLETOKEN_MINGW_BIN`、`IDLETOKEN_CUDA_RUNTIME_DIR` 或 `IDLETOKEN_MBEDTLS_SRC`。
+在[官方发行页](https://github.com/idletoken/IdleToken/releases)展开 **Assets**，按系统和处理器选择下表的文件。跳过 Source code 源码压缩包和单独的组件包。安装前请核对该版本公布的文件摘要。摘要不符或验签失败时，停止安装并重新取得可信副本。
 
-## 💬 获取帮助
+| 你的电脑 | 文件名结尾 | 安装方式 |
+| --- | --- | --- |
+| Windows x64 | `_x64-setup.exe` | 确认已安装 Microsoft Edge WebView2 Runtime，运行安装程序，完成后从开始菜单打开 |
+| Apple 芯片 Mac | `_aarch64.dmg` | 打开磁盘映像，将 IdleToken 拖入「应用程序」 |
+| Debian、Ubuntu | `_amd64.deb` 或 `_arm64.deb` | 用系统的软件包管理器安装 |
+| 使用 RPM 的 Linux | `.x86_64.rpm` 或 `.aarch64.rpm` | 用系统的软件包管理器安装 |
 
-遇到安装、组网、API 或源码构建问题时，请先搜索[已有 issue](https://github.com/idletoken/IdleToken/issues)；若需新建 issue，请附上操作系统、IdleToken 版本、硬件信息、失败命令与相关报错或日志片段。
+Linux 需要 glibc 2.35 或更高版本及安装包列明的桌面依赖。现有 NVIDIA 配置要求受支持的显卡架构、驱动和至少 8,000,000,000 字节物理显存。Apple 芯片使用统一内存。实际能运行的模型还取决于可用内存、上下文和磁盘空间。企业用户请使用所在单位分发的独立客户端和站点。
 
----
+Windows 升级前请先退出旧版。早期按用户安装的程序、启动项和数据会保留。升级后检查系统的启动应用，避免同时运行两个版本。
 
-<p align="center">
-  <a href="https://idletoken.ai">项目主页</a>
-  · <a href="https://github.com/idletoken/IdleToken/releases">版本发布</a>
-  · <a href="https://github.com/idletoken/IdleToken/issues">问题反馈</a>
-  · <a href="LICENSE">Apache-2.0 许可</a>
-</p>
+### 首次启动
 
-<p align="center"><sub>第三方项目致谢见 <a href="NOTICE">NOTICE</a>。</sub></p>
+「本机 AI」会显示推荐模型和预计下载量。正在估算或暂时无法估算时，下载量仍然未知。即使预计无需下载，启动时也会复核并补齐缺失的文件。按流量计费时，先看预计用量和可用空间，再点击「启动服务」。点击后直接开始准备，中途可切换页面或取消，已验证的文件和可用断点会保留。就绪后点「开始聊天」发送一条短消息。只有实际服务确认支持图片时才可读图。
+
+新配置从 32K 开始。选择 400K 时请求的是 409,600 个词元。原有选择会保留，客户端不会为了启动而改变你的明确要求。未接入应用时，把模型和精度改回「自动」可重新推荐。上下文可恢复默认 32K。
+
+复制应用配置后，自动模式会保留该应用使用的模型和端口。要换模型，请在「自定义配置」里明确选择，重启服务后用新配置更新应用。
+
+「自定义配置 → 资源上限」中的内存和显存限制需要有能力执行该限制的获准构建。当前内置组合均不支持硬上限。选择「均衡」「节制」或自定义非零上限后，如果没有符合要求的构建，客户端会保留限制并在下载前停止。
+
+### 接入常用软件
+
+1. 就绪后点击「接入应用」，选择 OpenAI 或 Claude Code。点击「复制给智能体」，粘贴给智能体并告诉它目标软件名称。指令要求保留原有配置和默认项。
+2. 手动设置时，使用界面里实际运行的端口和模型 ID。OpenAI 兼容应用的基础地址以 `/apps/openai/v1` 结尾，Claude Code 的地址以 `/apps/claude-code` 结尾，可复制对应系统的整段环境变量。启用本机鉴权时，在自己的设备上另行设置 `IDLETOKEN_API_TOKEN`。指令只引用变量，不包含实际密钥。
+3. 在目标软件中发送一条不含私人内容的短消息。核对本机地址、模型和回复。官方个人版还可以在活动记录中查看本机调用。更换模型或端口后，重新复制当前配置。
+
+新设置的本机令牌只在本次打开客户端期间有效，重新打开后请再次输入。不要沿用其他服务的凭据。
+
+**只在本机测试接入时**，给测试请求添加 `X-IdleToken-Local-Only: 1`。应用不支持自定义请求头时，先确认自动外援已关闭，测试时拒绝单次转发。不确定时暂停测试，保留原有转发偏好。官方版中，已登录并授权付费外援时，发往本机地址的合格请求也可能转交其他设备，成功后会消耗火花。共享需另行开启并通过平台准入。自行编译的开源客户端只在本机回环地址提供服务，拒绝带网页来源标头的请求。
+
+### 升级和排障
+
+保留原来的模型目录。客户端会复用已核验文件。一般更新在下次启动时试用，不打断当前会话。新版失败时可恢复仍然获准且兼容的旧服务，已中断的请求不会自动重发。从多机版迁移时，请先确认单台电脑上有足够空间和完整模型。
+
+账号、共享和付费外援各自授权。开启本机服务无需开通这些功能。共享暂不可用时可以继续本机使用。
+
+| 遇到的问题 | 可以怎么做 |
+| --- | --- |
+| 没有匹配的方案 | 检查驱动、模型、精度、必要功能和资源上限。如果必须保留硬上限，请等待明确支持该限制的构建。只有你决定取消限制时，才在「自定义配置 → 资源上限」里选「不限制」 |
+| 内存或磁盘不足 | 关闭占用资源的程序，或按提示在对应磁盘腾出空间。缩短上下文也可能降低内存需求 |
+| 下载中断或校验失败 | 恢复网络或重新连接模型盘，再从客户端重试。请保留分片，不要手工替换程序或关闭校验 |
+| 原端口被占用 | 先核对占用的程序。必要时设置新端口并更新应用，切勿向未确认的服务发送密钥 |
+| 软件无法连接 | 核对就绪状态、当前服务地址、模型 ID 和鉴权设置。旧服务令牌丢失时需要重新设置 |

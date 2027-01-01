@@ -9,6 +9,13 @@ export function fmtBytes(b: number): string {
   return `${b} B`;
 }
 
+// Never tell someone to free less space than the installer needs.
+export function fmtDeficit(b: number): string {
+  if (b >= GiB) return `${(Math.ceil(b / GiB * 10) / 10).toFixed(1)} GiB`;
+  if (b >= MiB) return `${Math.ceil(b / MiB)} MiB`;
+  return `${b} B`;
+}
+
 /** Compact user-facing precision name. Some vendor manifests use the entire
  * model/file stem as the quant identifier; keep that value for machine-facing
  * matching while showing only the actual precision in the UI. */

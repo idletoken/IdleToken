@@ -1,5 +1,13 @@
-/* Self-hosted fonts (offline-first: no CDN). latin + latin-ext only;
-   CJK falls back to the system stack. Generated from Google Fonts CSS. */
+/* Self-hosted fonts. Rebuild the Chinese UI subset with scripts/subset_ui_font.py.
+   Characters outside the interface vocabulary use the local system fonts. */
+@font-face {
+  font-family: 'IdleToken UI SC';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('/fonts/noto-sans-sc-ui.woff2') format('woff2');
+  unicode-range: U+3000-303F, U+3400-9FFF, U+FF00-FFEF;
+}
 
 @font-face {
   font-family: 'IBM Plex Mono';

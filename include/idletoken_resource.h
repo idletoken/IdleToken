@@ -145,58 +145,16 @@ static inline uint64_t idletoken_ram_expert_usable(uint64_t ram_total,
 #define IDLETOKEN_OS_HEADROOM_MIN_BYTES (4ull * 1024ull * 1024ull * 1024ull)
 #define IDLETOKEN_OS_HEADROOM_MAX_BYTES (12ull * 1024ull * 1024ull * 1024ull)
 
-/* Hardware floor. A node below any of these cannot serve layers, and finding
- * that out at model-load time (or worse: as garbage tokens) is exactly the
- * experience this floor exists to prevent.
- *
- * cc 7.5 = Turing. Say plainly what this is and is not: it is a SUPPORT
- * boundary, not a claim that older cards cannot run the engine. The pinned
- * llama.cpp does support Volta -- ggml-cuda/common.cuh defines
- * GGML_CUDA_CC_VOLTA (700) and gates a dedicated VOLTA_MMA_AVAILABLE
- * tensor-core path on it -- and a real Tesla V100 (cc 7.0, driver 580.173.02)
- * passed every probe and floor check on 2026-08-17 once the floor was lowered.
- * We choose not to carry it.
- *
- * Why 7.5 and not lower, now that the old reason is gone (it used to read
- * "the tensor-core / fp16 paths the ds4 and ds4x kernels are written against",
- * and those kernels were shelved on 2026-08-16 -- Makefile: DS4X_*_OBJ :=
- * # shelved -- so the floor was guarding a dead code path):
- *
- *   - NVIDIA is removing the ground under pre-7.5. CUDA 12.9 already warns
- *     "support for offline compilation for architectures prior to sm_75 will
- *     be removed in a future release", and CUDA 13.0 has removed sm_70
- *     outright (measured with `nvcc --list-gpu-arch` on both: 12.9 emits 70,
- *     13.0 starts at 75). Supporting Volta means pinning the whole Linux
- *     build to a 12.x toolkit for as long as we promise it.
- *   - Every supported architecture is a testbed obligation, not just a
- *     -gencode flag. Nothing in the acceptance ladder covers Volta.
- *
- * So the floor is 7.5 because that is where our toolchain and our testing can
- * both hold, and anyone with older hardware can build for it themselves.
- *
- * The driver floor tracks the CUDA toolkit this build is compiled against,
- * because that is what the runtime demands. It used to be two hand-written
- * constants -- Windows 527.41 (CUDA 12.x) and Linux 580.65 (CUDA 13.0) -- with
- * a comment saying "rebuild against a different toolkit => update these".
- * Nobody does. On 2026-08-16 a Linux build made with CUDA 12.4 still refused
- * an RTX 4090 on driver 550.142, quoting the 580.65 floor of a toolkit it was
- * not built with: a perfectly capable machine turned away with a sentence that
- * was simply false for those bytes. The same coupling had already misfired on
- * Windows (docs/cross-machine-pp-analysis.md: a CUDA 13.3 build refused a
- * 555.85 laptop until it was rebuilt against 12.8).
- *
- * So derive it. CUDART_VERSION is defined by the CUDA headers this
- * translation unit is compiled with, and minor-version compatibility means
- * the floor is a function of the MAJOR version only: any 12.x runs on the
- * 12.0 minimum driver. Values are NVIDIA's published per-toolkit minimums.
- *
- * ⚠ Residual gap, deliberately left visible rather than papered over: what
- * actually loads CUDA at inference time is llama.cpp's backend, built by
- * scripts/build_llamacpp.sh with whatever toolkit that machine has -- not
- * necessarily the one coord/worker were compiled against. When they differ,
- * this floor describes the wrong binary. It is right whenever both are built
- * on the same machine (every path we ship today), and it can no longer be
- * wrong merely because someone forgot to edit a constant. */
+/* CUDA 13 builds start at Turing. Older discrete x64 devices use separately
+ * packaged CUDA 12.9 components, selected by exact SM, not by marketing name.
+ * Keep their published driver floor independent of the probe build host. */
+#ifdef _WIN32
+  #define IDLETOKEN_CUDA12_DRIVER_MAJOR 576
+  #define IDLETOKEN_CUDA12_DRIVER_MINOR 2
+#else
+  #define IDLETOKEN_CUDA12_DRIVER_MAJOR 575
+  #define IDLETOKEN_CUDA12_DRIVER_MINOR 51
+#endif
 #define IDLETOKEN_MIN_CC_MAJOR   7
 #define IDLETOKEN_MIN_CC_MINOR   5
 
@@ -239,13 +197,12 @@ static inline uint64_t idletoken_ram_expert_usable(uint64_t ram_total,
     #define IDLETOKEN_MIN_DRIVER_MINOR 60
   #endif
 #endif
-/* Hard constraint (docs/architecture.md §2): every node needs a GPU with at least this much VRAM
- * (CUDA context + workspace + at least one layer). Unified-memory hosts are
- * exempt — their "VRAM" is host RAM. */
-#define IDLETOKEN_MIN_VRAM_BYTES (8ull * 1024ull * 1024ull * 1024ull)
+/* The product floor is 8 GB of reported device capacity. A nominal
+ * 8 GiB board may expose slightly less than 8192 MiB after reservations.
+ * Never round up the actual bytes passed to an engine. */
+#define IDLETOKEN_MIN_VRAM_BYTES 8000000000ULL
 
-/* Apple Silicon floor. The VRAM floor above is waived for unified-memory hosts
- * (their "VRAM" is host RAM), so a Mac would otherwise have no floor at all.
+/* Apple Silicon floor. Metal has its own working-set check.
  * The number it is applied to is Metal's recommendedMaxWorkingSetSize, which
  * on the machines measured so far sits near 74% of physical RAM — so this
  * admits an 8 GB Mac and refuses anything smaller. Same reasoning as the CUDA
@@ -276,7 +233,7 @@ typedef struct {
     idletoken_gpu_vendor gpu_vendor;
     uint8_t  cc_major;          /* CUDA only; 0 on Metal */
     uint8_t  cc_minor;          /* CUDA only; 0 on Metal */
-    char     driver_version[32]; /* NVML "580.126.09" — empty if unreadable */
+    char     driver_version[32]; /* NVML driver or Metal macOS ProductVersion, empty if unreadable */
     bool     unified_memory;     /* DGX Spark / Grace: 1, discrete VRAM: 0 */
     uint64_t vram_total;
     uint64_t vram_used_other;    /* in use by *other* processes */
@@ -319,6 +276,17 @@ typedef struct {
 
     /* Storage at the configured GGUF dir */
     uint64_t disk_avail;
+
+    /* Optional local ranking hints, never a capacity or wire-protocol input.
+     * Zero means the driver did not expose the value. */
+    uint32_t memory_bus_bits;
+    uint32_t memory_clock_max_mhz;
+    /* Local probe metadata. NVML indices are not CUDA runtime ordinals.
+     * Never serialize this field on the historical worker wire. */
+    uint32_t cuda_device_count;
+    /* Local Metal evidence only. A macOS patch can change its build without
+     * changing the ProductVersion. Never expose this as a numeric driver. */
+    char metal_build[32];
 } idletoken_resource_report;
 
 /* Run the probe. `gguf_dir` may be NULL to skip disk probing. Returns 0 on
@@ -326,12 +294,12 @@ typedef struct {
  * be left at zero if a sub-probe fails. */
 int idletoken_resource_probe(idletoken_resource_report *out, const char *gguf_dir);
 
-/* Why a machine cannot take part. Kept as a code (not just a string) so the
- * client can localize; `reason` carries the human sentence for CLI/log use. */
+/* Admission for the original CUDA/Metal builds only. Other approved
+ * backends have independent device and driver requirements. */
 typedef enum {
     IDLETOKEN_HW_OK = 0,
-    IDLETOKEN_HW_NO_GPU,          /* NVML absent or no device: no driver at all */
-    IDLETOKEN_HW_CC_TOO_LOW,      /* pre-Turing card */
+    IDLETOKEN_HW_NO_GPU,          /* no visible candidate for these builds */
+    IDLETOKEN_HW_CC_TOO_LOW,      /* excludes the supported CUDA 12 targets */
     IDLETOKEN_HW_DRIVER_TOO_OLD,  /* driver older than the shipped CUDA needs */
     IDLETOKEN_HW_VRAM_TOO_SMALL,  /* < IDLETOKEN_MIN_VRAM_BYTES */
     IDLETOKEN_HW_GPU_UNSUPPORTED, /* a GPU, but not one we have a backend for
@@ -340,10 +308,7 @@ typedef enum {
     /* Append-only: the client mirrors these numbers (client/src/types.ts) and
      * old builds keep sending the old ones. Inserting in the middle would
      * relabel every refusal already in the field. */
-    IDLETOKEN_HW_MACOS_SEALED,    /* Apple Silicon: capable, but the macOS
-                                   * compute-node line is parked before v0.1.
-                                   * See idletoken_macos_node_sealed() in
-                                   * idletoken_proto.h for why and how to lift. */
+    IDLETOKEN_HW_MACOS_SEALED,    /* Reserved for archived worker records. */
 } idletoken_hw_status;
 
 /* --- "this machine will not join, and retrying will not help" contract -----
@@ -367,15 +332,10 @@ typedef enum {
 #define IDLETOKEN_JOIN_REFUSED_MARK "JOIN_REFUSED: "
 #define IDLETOKEN_EXIT_JOIN_REFUSED 2
 
-/* Verdict on whether this machine can serve layers at all. Writes a one-line
- * explanation into `reason` (what is wrong AND what is required) — the product
- * promise is "say what you need", not "fail mysteriously later". Callers must
- * refuse to join the cluster on anything but IDLETOKEN_HW_OK: a node that limps
- * along on an unsupported GPU produces garbage tokens, not an error.
- *
- * Test hooks (probe-time, see resource.c): IDLETOKEN_FORCE_NO_NVML=1,
- * IDLETOKEN_FAKE_CC=6.1, IDLETOKEN_FAKE_DRIVER=470.00,
- * IDLETOKEN_FAKE_VRAM_GIB=7. */
+/* Existing CUDA/Metal runtime verdict. Other reviewed adapters independently
+ * bind an exact inventory target. IDLETOKEN_FORCE_NO_NVML can only hide the
+ * GPU. Synthetic hardware values require a separate test binary compiled
+ * with IDLETOKEN_TEST_HARDWARE_OVERRIDES=1. */
 idletoken_hw_status idletoken_hw_check(const idletoken_resource_report *r,
                                  char *reason, size_t cap);
 

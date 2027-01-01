@@ -1,22 +1,74 @@
 IdleToken
 Copyright 2026 IdleToken contributors
 
-IdleToken's original code, including its original additions and modifications
-to llama.cpp, is licensed under the Apache License, Version 2.0 (see LICENSE),
-unless otherwise stated. Third-party material retains its respective
-copyright notices and license terms.
+IdleToken's local inference source is distributed under the Apache License,
+Version 2.0 (see LICENSE), unless otherwise stated. Existing public releases
+retain their original grants and notices, including original contributions
+to llama.cpp. The current desktop separates local inference, backend management
+and the API host from the official online extensions.
+
+The official personal client includes additional proprietary account,
+compute-sharing, overflow assistance, platform communications and settlement
+modules. The Apache license for the public core grants no new rights to these
+separate proprietary modules. Third-party works retain their own licenses.
+Model weights are obtained separately under the respective authors' terms.
+
+See THIRD_PARTY_NOTICES.md for the upstream copyright notices and MIT
+license terms covering source excerpts in the build scripts and patches.
 
 --------------------------------------------------------------------------
 Third-party components
 --------------------------------------------------------------------------
 
-llama.cpp — IdleToken distributes a modified version of this inference engine.
-    The upstream commit is recorded in scripts/llamacpp-patches/UPSTREAM;
-    IdleToken's modifications are maintained in scripts/llamacpp-patches/.
-    Copyright (c) 2023-2026 The ggml authors
-    MIT License — full text in the upstream checkout's LICENSE and in
-    licenses/llamacpp-MIT.txt inside the installers
-    Upstream: https://github.com/ggml-org/llama.cpp
+Basalt — NVIDIA inference component for supported desktop packages.
+    Copyright (c) 2026 Jesús Gulfo
+    MIT License. See basalt/LICENSE and basalt/THIRD_PARTY_LICENSES
+    in the corresponding program component on supported targets.
+    Upstream: https://github.com/jesdga95/basalt
+
+Basalt-Ampere and Basalt-Ada — Windows and Linux x64 desktop builds.
+    Copyright (c) 2026 Jesús Gulfo
+    MIT License. Each distribution includes LICENSE and THIRD_PARTY_LICENSES
+    in the sm86/basalt and sm89/basalt component directories respectively.
+    https://github.com/dunkman/Basalt-Ampere
+    https://github.com/KurrynDev13/Basalt-Ada
+
+Lapilli-V100 — Basalt build for NVIDIA Volta.
+    Copyright (c) 2026 Jesús Gulfo
+    Copyright (c) 2026 the Lapilli contributors (the V100 port)
+    MIT License. See sm70/basalt/LICENSE and THIRD_PARTY_LICENSES.
+    Upstream: https://github.com/chris83-dev/lapilli-v100
+
+Strata — single-device inference components and Python control code.
+    Copyright (c) 2026 Niko1221 and the Strata contributors
+    MIT License. See runtime/local/terminal/LICENSE, the individual engine
+    license directories and the notices in terminal/third_party.
+    The x64 distribution includes separate CUDA 12 components and notices
+    in the cuda12 component directories. The Pascal SM 6.0 builds of Glimmer and
+    DSV41 use the pinned source with a portable byte-dot path for DSV41.
+    Upstream: https://github.com/Niko1221/Strata
+
+GNU C++ standard library and runtime support for Linux CUDA components.
+    Copyright (C) Free Software Foundation, Inc. and contributors.
+    See the GPL version 3 text and GCC Runtime Library Exception 3.1
+    under native/notices in each Linux CUDA dependency set.
+
+Python and bundled dependencies — see the Python distribution's LICENSE
+    and the package metadata and notices under runtime/local/packages.
+    The pinned sources are listed in runtime/local/runtime.lock.json.
+
+IBM Plex Mono, IBM Plex Sans and Space Grotesk — bundled Latin UI fonts.
+    Copyright 2017 and 2019 IBM Corp. All rights reserved.
+    Copyright 2020 The Space Grotesk Project Authors.
+    SIL Open Font License 1.1, reproduced in client/public/fonts/desktop-fonts-OFL.txt.
+    https://github.com/IBM/plex
+    https://github.com/floriankarsten/space-grotesk
+
+Noto Sans SC — subset of the variable font for Chinese desktop UI labels.
+    Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+    SIL Open Font License 1.1, reproduced in client/public/fonts/noto-sans-sc-OFL.txt
+    alongside the font in the client assets.
+    Upstream: https://github.com/google/fonts/tree/a85815a42757630ce188fdad368c2dfc444d4773/ofl/notosanssc
 
 Tauri — the application framework used by IdleToken's client.
     Copyright (c) 2017 - Present Tauri Apps Contributors
@@ -24,52 +76,28 @@ Tauri — the application framework used by IdleToken's client.
     LICENSE_APACHE-2.0 and LICENSE_MIT files
     Upstream: https://github.com/tauri-apps/tauri
 
-Mbed TLS (v3.6.7) — the TLS implementation used by IdleToken's transport patch
-    for the ggml RPC link. Not vendored here either: the patched llama.cpp
-    build pulls it through CMake FetchContent and links it statically, so it is
-    present in the llama-server and rpc-server executables shipped inside the
-    installers.
-    Copyright The Mbed TLS Contributors
-    Apache License 2.0 — full text in the LICENSE file of the fetched source
-    Upstream: https://github.com/Mbed-TLS/mbedtls
-
-NVIDIA CUDA Toolkit runtime — the Windows and Linux CUDA installers include
+NVIDIA CUDA Toolkit runtime — the Windows and Linux CUDA components include
     the redistributable CUDA Runtime and cuBLAS dynamic libraries required by
-    the bundled llama.cpp engine (cudart, cuBLAS and cuBLASLt). The NVIDIA
+    the packaged CUDA components (cudart, cuBLAS and cuBLASLt). The NVIDIA
     display driver and its libcuda/driver DLL are not redistributed and must
     be supplied by the user's NVIDIA driver installation.
     Copyright (c) NVIDIA Corporation and affiliates
     NVIDIA Software License Agreement — full text is shipped in
-    licenses/NVIDIA-CUDA-EULA.txt in CUDA-enabled installers
+    the applicable library packs and their notices directories
     Upstream: https://developer.nvidia.com/cuda-toolkit
 
 --------------------------------------------------------------------------
-Third-party components vendored in this repository
+Other dependencies
 --------------------------------------------------------------------------
 
-vendor/tweetnacl/ — TweetNaCl, "a crypto library in 100 tweets"
-    Linked into idletoken-worker and idletoken-coord.
-    Public domain, dedicated by D. J. Bernstein, Bernard van Gastel,
-    Wesley Janssen, Tanja Lange, Peter Schwabe, Sjaak Smetsers.
-    Upstream: https://tweetnacl.cr.yp.to/20140427/
+The client uses React, React DOM, react-markdown, remark-gfm, fflate,
+PDF.js and Tauri plugins. Their own terms and the Rust crate licenses
+are recorded with their distributions. scripts/audit_local.py inventories
+the installed packages for the build host in target/release/local-audit.json.
+The static engine dependencies have notices alongside the engine programs.
 
-vendor/blake2/ — BLAKE2b (RFC 7693), unkeyed one-shot subset
-    Linked into idletoken-coord.
-    Public domain / CC0, matching the upstream reference dedication by
-    Samuel Neves and Jean-Philippe Aumasson.
-    Upstream: https://github.com/BLAKE2/BLAKE2
-
-vendor/puff/ — puff, the small reference DEFLATE decompressor from zlib.
-    Linked into idletoken-platform-agent, which is the only inflater of a
-    deflated sealed job. Chosen over linking zlib itself because this is a
-    few hundred lines with no allocation and no build-system reach.
-    Copyright (C) 2002-2013 Mark Adler. zlib licence; its full text is in the
-    header of vendor/puff/puff.h, which ships with the source.
-    Upstream: https://github.com/madler/zlib (contrib/puff)
-
-Model weights are NOT distributed with this software. IdleToken downloads
-GGUF files published by their respective authors; those files carry their
-own licenses (DeepSeek-V4-Flash-0731 is MIT, per its model card).
+The retained historical MIT notice for ds4 is at vendor/ds4/LICENSE (ds4-MIT.txt
+in official package notices). This source release excludes that implementation.
 
 --------------------------------------------------------------------------
 Trademarks

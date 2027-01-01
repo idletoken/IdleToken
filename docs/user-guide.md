@@ -1,402 +1,75 @@
-# IdleToken user guide
+# IdleToken desktop guide
 
-IdleToken can run a large language model on one supported computer or combine
-several Windows, Linux, and macOS computers on the same LAN into an inference
-cluster. Once running, it provides OpenAI- and Anthropic-compatible APIs.
+[Guide in Simplified Chinese](../README.zh-CN.md#desktop-guide)
 
-[Chinese version](user-guide.zh-CN.md)
+This guide describes the current source tree. Check the notes for your installed version before upgrading. You can run a model and connect a local application without an account.
 
-This guide covers installation, accounts, models, LAN clustering, compute
-sharing, API access, and common troubleshooting.
+## Install the personal client
 
-## Contents
+Expand **Assets** on the [official releases page](https://github.com/idletoken/IdleToken/releases). Choose the installer for your operating system and processor. Skip the source archives and any separate runtime components. Verify the published checksum before installing. If the checksum differs or a signature check fails, stop and obtain a verified copy.
 
-1. [Check the device requirements](#1-check-the-device-requirements)
-2. [Install IdleToken](#2-install-idletoken)
-3. [Create an account and sign in](#3-create-an-account-and-sign-in)
-4. [Run your first model](#4-run-your-first-model)
-5. [Build a LAN cluster](#5-build-a-lan-cluster)
-6. [Share spare compute](#6-share-spare-compute)
-7. [Connect Claude Code and API clients](#7-connect-claude-code-and-api-clients)
-8. [Troubleshoot](#8-troubleshoot)
+| Computer | File | Installation |
+| --- | --- | --- |
+| Windows x64 | `_x64-setup.exe` | Check that Microsoft Edge WebView2 Runtime is installed. Run the installer and launch IdleToken from the Start menu. |
+| Apple silicon Mac | `_aarch64.dmg` | Open the disk image and drag IdleToken to Applications |
+| Debian or Ubuntu | `_amd64.deb` or `_arm64.deb` | Open the matching package with your package manager |
+| RPM-based Linux | `.x86_64.rpm` or `.aarch64.rpm` | Install the matching RPM with your package manager |
 
-## 1. Check the device requirements
+Linux requires glibc 2.35 or later and the desktop libraries listed by the package. The built-in NVIDIA configurations require at least 8,000,000,000 bytes of physical video memory, a supported architecture and a compatible driver. Apple silicon uses one shared memory pool. Actual requirements vary with the model, precision, context length and available disk space. Detection alone does not establish that a compatible backend is available.
 
-### Compute nodes
+On Windows, exit the previous version before upgrading. An older per-user installation, its startup settings and your data remain in place. Check your startup apps to avoid running both versions.
 
-| Item | Requirement |
+There is one personal edition for each target. It includes the proprietary account and sharing features. The [local source build](local-source-build.md) runs independently. Enterprise users should install their organization's separate client and use the assigned site.
+
+## Start a local service
+
+1. Open **Local AI** in the personal client or **Service** in the local source build. Check the estimated download and available disk space. **On a metered connection, check how much data you have left before starting.** If the estimate is pending or unavailable, starting may download tens of gigabytes. Even a zero estimate can change if the startup check finds missing or damaged files.
+2. Choose **Start service** once to authorize the required downloads. IdleToken checks the device, selects a compatible model and backend, downloads and verifies missing files, then starts the service. Even large downloads begin without a second prompt. You can leave the page and return to the same task. Cancelling keeps verified files and usable partial downloads.
+3. Wait for the running model to appear. Select **Start chatting** and send a short message. The image option appears only when the running service confirms it supports image input.
+
+### Customize the model and memory use
+
+Stop the service before changing these settings. In the personal client, open **Local AI → Customize → Resource limits**. In the local source build, open **Service → Customize → Resource limits**.
+
+**The current built-in configurations cannot enforce hard memory limits.** The **Balanced** and **Conservative** presets and any nonzero **Custom** limit in MiB require an approved backend build that explicitly supports them. If none is available, the service stays stopped. IdleToken never relaxes your limits automatically. Select **No limit** only if you can run without a cap.
+
+Under **Customize**, you can also select the model, precision and context. New configurations use 32K (32,768 tokens). A 400K selection requests exactly 409,600 tokens. A saved choice stays in place if it becomes unavailable. A shorter context can reduce memory use.
+
+## Connect an application
+
+After startup, select **Connect an app** and choose OpenAI or Claude Code. Use **Copy for an agent** and tell the agent which application you use. The instructions ask for a separate profile, preserve your defaults and suggest a short test. If you prefer manual setup, copy the individual fields or the shell block shown for your system.
+
+Using a copy button tells IdleToken that an app may depend on this address, even before you send a request. With automatic selection, future starts keep the current model ID and port. If you explicitly change the model or port, restart the service, copy the new settings and reconnect the app.
+
+| Field | Value |
 | --- | --- |
-| Windows or Linux GPU | NVIDIA Turing / RTX 20 series or newer, with at least 8 GiB of physical VRAM |
-| macOS | Apple Silicon with Metal and unified memory |
-| Driver | A supported NVIDIA driver; no separate CUDA Toolkit installation is required |
-| Storage | An SSD with room for a complete copy of the selected GGUF on every compute node |
-| Network | The same LAN for multi-machine use; gigabit Ethernet is recommended |
-| Version | The same IdleToken version on every machine in a cluster |
+| OpenAI-compatible base URL | The displayed loopback address ending in `/apps/openai/v1` |
+| Claude Code base URL | The displayed address ending in `/apps/claude-code` |
+| Model | The current model ID shown by IdleToken |
+| Optional local authentication | Set the secret locally and reference `IDLETOKEN_API_TOKEN` in the application environment |
 
-AMD and Intel GPUs, CPU-only computers, and Intel Macs cannot join a cluster as
-compute nodes. The client may still open, but cluster creation and joining
-require supported compute hardware. IdleToken never silently falls back to CPU
-inference.
+Do not paste a token into a chat or support report. If authentication is off, IdleToken omits the key field. Keep the application on the same computer. The service uses loopback and rejects browser-origin requests. See the [security notes](../SECURITY.md).
 
-### Models and context windows
+Use a separate profile without credentials from other services. New local tokens last for the current session. Enter the token again after reopening IdleToken.
 
-- The client offers an adapted model catalog. It does not accept arbitrary
-  local model paths or Hugging Face URLs.
-- Models marked with image support can accept pictures; other models accept
-  text only.
-- The default context is exactly 128K. The selector also offers exact 256K and
-  1M windows when the model supports them. Startup never silently changes the
-  selected window to another tier.
-- Both **On this machine only** and **Across several machines** remain visible.
-  Multi-machine execution is the default primary action, without a
-  "recommended" label. A capacity warning does not disable either choice, and
-  an explicit multi-machine choice never silently falls back to local mode.
-- The capacity card is a preflight estimate. Startup performs the final check.
+For **local inference only**, send the header `X-IdleToken-Local-Only: 1`. If your app cannot set a custom header, check that automatic assistance is off and decline any one-time forwarding request during the test. If in doubt, pause the test and preserve your forwarding preferences. In the official app, signing in and authorizing paid assistance allows eligible requests sent to the loopback address to be forwarded to another provider. Successful assistance costs Sparks. Sharing requires a separate opt-in and platform approval.
 
-## 2. Install IdleToken
+Send one short, non-sensitive request from the target application. Verify the local address, model and reply. In the official client, also check the matching local activity record. Copying instructions alone does not verify a connection.
 
-Download the package matching your operating system and CPU architecture from
-[GitHub Releases](https://github.com/idletoken/IdleToken/releases/latest).
+## Upgrades and recovery
 
-| System | Release artifact |
+- Keep the existing model directory. IdleToken verifies reusable files and only fetches missing data. A normal catalog update leaves the current service running. The next start can try an approved replacement. If it fails, the client can return to a compatible, still-authorized installation. Interrupted requests are never replayed automatically.
+- Old preferences are retained when their origin is unclear. **Automatic** still protects the model and port used by a connected app. Enter the token again if a previously authenticated service requires it.
+- The current service uses one computer. LAN worker pairing and network ports are unnecessary. Previous multi-computer installations need a compatible local device and a complete model on it.
+- In the official client, sharing your computer and using paid assistance have separate permissions. Local inference remains available when a build does not qualify for sharing. Signing in alone does not enable either feature.
+
+| Symptom | What to do |
 | --- | --- |
-| Windows x64 | `IdleToken_<version>_x64-setup.exe` |
-| Apple Silicon macOS | `IdleToken_<version>_aarch64.dmg` |
-| Debian / Ubuntu x86_64 | `IdleToken_<version>_amd64.deb` |
-| Debian / Ubuntu arm64 | `IdleToken_<version>_arm64.deb` |
-| RPM-based Linux x86_64 | `IdleToken-<version>-1.x86_64.rpm` |
-| RPM-based Linux arm64 | `IdleToken-<version>-1.aarch64.rpm` |
-
-Only the packages listed above are official release targets. Users of other
-Linux distributions may adapt the open-source build, but those packages are
-not produced or supported by the project.
-
-### Windows
-
-1. Download and run the NSIS `.exe`.
-2. The installer is not Authenticode-signed, so SmartScreen may show "Windows
-   protected your PC." First compare its SHA-256 digest with the value on the
-   Release page:
-
-   ```powershell
-   Get-FileHash .\IdleToken_<version>_x64-setup.exe -Algorithm SHA256
-   ```
-
-3. If the digest matches, choose **More info -> Run anyway**.
-4. Allow the Windows Firewall prompt. If automatic rule creation fails, the
-   client log shows the command that must be run as administrator.
-
-### macOS
-
-1. Open the `.dmg` and drag IdleToken into Applications.
-2. On first launch, right-click IdleToken and choose **Open**. If macOS still
-   blocks it, use **System Settings -> Privacy & Security -> Open Anyway**.
-3. Apple Silicon Macs can compute. Intel Macs are not supported as compute nodes.
-
-### Linux
-
-Debian / Ubuntu:
-
-```sh
-# x86_64
-sudo apt install ./IdleToken_<version>_amd64.deb
-
-# arm64
-sudo apt install ./IdleToken_<version>_arm64.deb
-```
-
-Fedora and compatible `dnf`-based distributions (see the glibc floor below):
-
-```sh
-# x86_64
-sudo dnf install ./IdleToken-<version>-1.x86_64.rpm
-
-# arm64
-sudo dnf install ./IdleToken-<version>-1.aarch64.rpm
-```
-
-Linux packages include the required user-space CUDA runtime libraries. You only
-need a compatible NVIDIA driver. Current Linux packages require glibc 2.35 and
-declare that floor in package metadata. The official Linux release lane
-supports `.deb` and `.rpm`; dependency names vary on other RPM distributions,
-so do not assume that the Fedora package installs unchanged on RHEL or
-openSUSE.
-
-IdleToken has no in-app updater. To upgrade, download and install the newer
-native package over the existing installation.
-
-## 3. Create an account and sign in
-
-You can build a private LAN cluster with a one-time pairing code and no account.
-An account is required to:
-
-- discover your own machines through account identity;
-- share compute;
-- use the platform API or shared marketplace.
-
-### Register and verify the email
-
-1. Open [idletoken.ai](https://idletoken.ai) and select **Sign up**.
-2. Enter an email address and a password of at least eight characters.
-
-   <img src="images/guide/03-portal-register.png" alt="IdleToken registration form" width="420">
-
-3. Open the message from `no-reply@idletoken.ai` and follow its link within 24
-   hours.
-4. Return to the portal and sign in.
-
-On the first visit, the portal uses Chinese when it is the browser's preferred
-language and English otherwise. After sign-in, a language change is saved to
-the account. Verification and password-reset messages use the same language.
-
-### Sign in to the desktop client
-
-Open the account control in the client and sign in with the same email address
-and password.
-
-<img src="images/guide/03-client-signin.png" alt="IdleToken client sign-in panel" width="460">
-
-Sign-in provides account identity, automatic pairing, and platform features.
-Private-cluster inference still runs on your machines and LAN.
-
-## 4. Run your first model
-
-### Choose the model, precision, and context
-
-1. Open **Cluster**.
-2. Choose a model and precision under **Selected**.
-3. Keep the default 128K context, or select 256K / 1M when the model supports
-   them. Larger windows generally require more VRAM or unified memory.
-4. Review the capacity card.
-
-<img src="images/guide/04-capacity.png" alt="Resource estimate for a selected model" width="620">
-
-- **Available** is measured from the current machine or cluster roster.
-- **Needed (estimated)** includes model weights, the selected context, and
-  runtime overhead.
-- A discrete-GPU MoE model may also show a system-memory estimate for expert
-  storage.
-
-### Download the model files
-
-If the selected model is not ready, choose **Download weights** and wait for the
-download and hash verification to finish. The client checks the complete set:
-all model shards, the vision file when required, and a compatible MTP draft
-when it is supplied separately. **Complete download** reuses verified files
-and downloads only missing or damaged files. Cancelling or a failed check
-stops preparation; the model is ready only after every required file passes.
-Starting an existing model also completes missing dependencies automatically.
-Compatible MTP runs by default without a separate switch. Its memory usage is
-included in the capacity check, keeping your selected context unchanged.
-Every compute node in a multi-machine deployment needs a complete copy of the
-model files.
-
-### Choose local or multi-machine execution
-
-- **Create a cluster** is the default primary action and combines several
-  machines. The next dialog also lets this machine join an existing cluster.
-- Choose **Run it here** when you explicitly want the no-LAN-RPC local path.
-
-The capacity estimate only warns; it does not disable either action. Startup
-performs the hard resource check for the exact selected context. If it reports
-`[RESOURCE_INSUFFICIENT]`, lower the precision, switch from 1M to 256K when
-applicable, free memory, or add compute nodes and try again.
-
-### Chat
-
-When the status becomes **Ready**, open **Chat** and send a message.
-
-<img src="images/guide/04-chat.png" alt="A text conversation with the Reasoning section collapsed" width="780">
-
-Model reasoning appears in a collapsed **Reasoning** section. When the current
-model supports images, an image button appears beside the composer. It accepts
-PNG, JPEG, WebP, and GIF files. If the button is absent, the current model is
-text-only.
-
-## 5. Build a LAN cluster
-
-```mermaid
-flowchart LR
-    A[Cluster creator]
-    B[Windows compute node]
-    C[Linux compute node]
-    D[Apple Silicon compute node]
-    A <-->|Encrypted LAN connection| B
-    A <-->|Encrypted LAN connection| C
-    A <-->|Encrypted LAN connection| D
-    U[Local API client] -->|127.0.0.1| A
-```
-
-### Before pairing
-
-On every compute node:
-
-1. Install the same IdleToken version.
-2. Connect to the same physical LAN. Do not route compute traffic through a
-   Tailscale, VPN, or other overlay address.
-3. Prepare the same model, precision, and context.
-4. Finish downloading and verifying the model files.
-
-### Use the same account
-
-Sign in with the same account on each machine. On the first machine, choose
-**Create with this account**. On every other machine, choose **Auto-join this
-account's cluster**. The client searches the current LAN for a cluster created
-under that account, so no pairing code is required.
-
-### Use a one-time pairing code
-
-1. On the first machine, choose **Create a cluster** and copy the pairing code.
-2. On each other machine, choose **Join cluster** and enter the code.
-3. Confirm that every expected machine appears in the member list.
-4. Start the cluster from the creator.
-
-Startup checks member versions, model files, and resources. If a member is not
-ready, the client identifies that machine and the reason. After every check
-passes, the status changes to **Cluster ready**; the coordinator's page shows
-the local API address. That API remains loopback-only on the coordinator.
-
-LAN discovery only finds machines; it does not broadcast the pairing
-credential. RPC connections between compute nodes use PSK-TLS encryption.
-
-## 6. Share spare compute
-
-Sharing is a separate opt-in. Creating a private cluster does not enable it.
-
-1. Sign in to the client and bring the model to **Ready**.
-2. Select **Share compute** in the top-right corner of the client.
-3. Wait for the button to change to **Sharing**.
-
-   <img src="images/guide/06-share-toggle.png" alt="Share-compute control in the client" width="400">
-
-4. Sign in to the portal and open **My Clusters**. Confirm that the service is
-   online, then manage pricing if needed.
-
-   <img src="images/guide/06-my-clusters.png" alt="A listed service in My Clusters" width="720">
-
-Turning sharing off prevents new platform work from being assigned to the
-service. Work already in progress is allowed to finish. If sharing reports a
-failure, open its error details or recent agent log and follow the message for
-the account, client version, or network issue.
-
-## 7. Connect Claude Code and API clients
-
-### Local API
-
-The default address is `http://127.0.0.1:8000`. It is reachable only from the
-computer running IdleToken. If you explicitly configured a local API token,
-for example through `IDLETOKEN_API_TOKEN`, send that token with each request.
-
-### Claude Code
-
-```sh
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8000
-export ANTHROPIC_API_KEY=idletoken
-claude
-```
-
-Claude Code requires a non-empty `ANTHROPIC_API_KEY`. If no local API token is
-configured, `idletoken` is only a placeholder. If you configured one, replace
-the placeholder with the real value.
-
-### OpenAI-compatible request
-
-```sh
-curl http://127.0.0.1:8000/v1/chat/completions \
-  -H 'content-type: application/json' \
-  -d '{"model":"<model-id>","messages":[{"role":"user","content":"Hello"}],"max_tokens":128}'
-```
-
-### Anthropic-compatible request
-
-```sh
-curl http://127.0.0.1:8000/v1/messages \
-  -H 'content-type: application/json' \
-  -d '{"model":"<model-id>","max_tokens":128,"messages":[{"role":"user","content":"Hello"}]}'
-```
-
-Both protocols support streaming responses. `GET /v1/models` reports the model
-served by this coordinator.
-
-### Platform API
-
-1. Sign in to the portal.
-2. Open the account menu in the top-right corner, then choose
-   **Sparks -> API keys**.
-3. Select **New key** and immediately copy the secret, which is shown once.
-
-<img src="images/guide/07-api-keys.png" alt="API-key management in the portal" width="760">
-
-```sh
-curl https://api.idletoken.ai/v1/chat/completions \
-  -H 'authorization: Bearer <your-key>' \
-  -H 'content-type: application/json' \
-  -d '{"model":"<model-name-or-model:quant>","messages":[{"role":"user","content":"Hello"}]}'
-```
-
-Platform requests spend Sparks from the account. Use the portal's Discover page
-or `GET /catalog` to see models and precisions with an online service.
-
-### Models and precisions
-
-When a request specifies only a model name, the platform uses the account's
-scheduling preference to choose among all currently available precisions and
-services for that model. When a request uses `model:quant`, the platform first
-tries the requested precision. If it is unavailable and **Allow higher-precision
-substitution** is enabled, the platform applies the same scheduling preference
-only to higher precisions of the same model. It never substitutes a lower
-precision. If no higher precision is available, or if substitution is disabled,
-the request returns a no-service error. Charges always use the precision that
-actually serves the request.
-
-## 8. Troubleshoot
-
-### Verification or reset mail does not arrive
-
-1. Check Spam and Promotions.
-2. Confirm that the account email address is spelled correctly.
-3. Wait for the cooldown shown by the portal, then resend once.
-4. If you find a legitimate message in Spam, mark it as "Not spam."
-
-### A machine cannot find the cluster
-
-1. Confirm the machines are on the same LAN and client isolation is disabled on
-   the router.
-2. Allow the operating-system firewall prompt.
-3. Disable a VPN that takes over LAN routes, and do not use an overlay address
-   such as Tailscale for compute traffic.
-4. Confirm that every machine runs the same IdleToken version.
-
-### The model cannot start
-
-- Use **Complete download** to check all model files and complete any required
-  vision or MTP files.
-- Use the capacity card and error details to free VRAM or RAM, select a lower
-  precision, or switch from 1M to 256K when applicable.
-- For a cluster, check whether the error identifies an offline or mismatched
-  member.
-
-### Loading takes too long
-
-A large model can take several minutes to load. Open the engine log to see its
-current stage. If the card shows an error, address the logged cause before
-trying again. Include the client version, error details, and relevant log when
-reporting a problem.
-
-### The Linux window is blank
-
-Launch the client once from a terminal:
-
-```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1 idletoken-client
-```
-
-If the interface appears, add that environment variable to the desktop
-launcher.
-
-### A second local request keeps waiting
-
-Local inference processes one request at a time, so later requests wait in a
-queue. If **Request help** is enabled, IdleToken looks for shared compute while
-the request remains queued locally. With no shared provider, it runs when the
-local slot becomes free. You can cancel a waiting request from Chat.
+| No compatible option | Check your driver, required features, model, precision, context and [resource limits](#customize-the-model-and-memory-use) |
+| Space or memory shortage | Free the indicated space on the affected volume, or close memory-intensive applications before retrying |
+| Download interrupted | Restore connectivity or reconnect the model volume, then retry. Keep partial files in place |
+| Verification failed | Retry from the client. Never replace program files manually or disable verification |
+| Application cannot connect | Confirm IdleToken is ready, check the exact model and address, and verify local authentication in that application |
+| Port already used | Check which program owns the address before entering a secret. Reconfigure the port and reconnect the application if necessary |
+
+If the problem persists, include only your operating system, device type, version and error code in a [support report](https://github.com/idletoken/IdleToken/issues). Remove personal paths, messages, account data and tokens.

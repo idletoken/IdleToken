@@ -1,7 +1,6 @@
-/* IdleToken Cluster — resource probe (Linux/Windows runtime NVML + macOS
- * Metal/mach).
+/* IdleToken local resource probe (Linux/Windows runtime NVML + macOS Metal).
  *
- * Numbers report what's *actually free for our worker*, after deducting what
+ * Numbers report what's available locally after deducting what
  * the system and other processes already use. VRAM carries no margin on top of
  * that measurement (retired 2026-09-01 — idletoken_resource.h says why).
  * Windows/Linux host RAM keeps its separate OS reserve. On macOS the kernel's
@@ -11,13 +10,22 @@
 /* _GNU_SOURCE comes via Makefile. */
 
 #include "idletoken_resource.h"
-#include "idletoken_proto.h"   /* idletoken_macos_node_sealed() — the seal is
-                                * shared with the coordinator's handshake */
-
+#include "idletoken_device.h"
+#include "idletoken_sha256.h"
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__) && !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+  #include <cpuid.h>
+#elif defined(_M_X64) && defined(_MSC_VER)
+  #include <intrin.h>
+#endif
+#if defined(__linux__) && defined(__aarch64__)
+  #include <sys/auxv.h>
+  #include <asm/hwcap.h>
+#endif
 
 #ifdef _WIN32
   #include <windows.h>
@@ -38,19 +46,46 @@
 #endif
 
 /* GPU probe backends:
- *   - Linux: compile against nvml.h, then load libnvidia-ml.so.1 from the
- *     NVIDIA driver at runtime. This lets the same coordinator binary run its
- *     explicit tokenizer-only mode on a CPU-only platform host.
+ *   - Linux: load libnvidia-ml.so.1 from the installed driver. Prefer the
+ *     Toolkit header on a CUDA build host. A local-only source build has
+ *     the same driver probe on a bare compiler installation.
  *   - Windows: load nvml.dll from the NVIDIA driver at *runtime* (see the
  *     _WIN32 probe_gpu below), so a driver-only machine with no CUDA toolkit
  *     can still report its GPU (driver-only one-click start, architecture.md §2). No nvml.h needed.
  *   - macOS: Metal via src/platform/mac/mac_gpu.m. No NVML equivalent exists
  *     and none is needed — see the Darwin probe_gpu below.
- * NVML ships with every NVIDIA driver, so neither runtime path adds a toolkit
- * dependency. Linux builds still need nvml.h at compile time. */
-#if !defined(_WIN32) && !defined(__APPLE__)
+ * Neither runtime path needs the CUDA Toolkit on the user's machine. */
+#if defined(__linux__) && !defined(IDLETOKEN_CPU_PROBE_ONLY)
   #define IDLETOKEN_HAVE_NVML 1
-  #include <nvml.h>
+  #if defined(__has_include)
+    #if __has_include(<nvml.h>)
+      #include <nvml.h>
+      #define IDLETOKEN_NVML_HEADER 1
+    #endif
+  #endif
+  #ifndef IDLETOKEN_NVML_HEADER
+    /* The two versioned Linux driver calls below use the 64-bit memory-v2
+     * and process-v2 layouts. The *function* querying processes is v3. */
+    typedef void *nvmlDevice_t;
+    typedef int nvmlReturn_t;
+    typedef int nvmlClockType_t;
+    typedef struct {
+        unsigned int version;
+        unsigned long long total, reserved, free, used;
+    } nvmlMemory_v2_t;
+    typedef struct {
+        unsigned int pid;
+        unsigned long long usedGpuMemory;
+        unsigned int gpuInstanceId, computeInstanceId;
+    } nvmlProcessInfo_t;
+    enum { NVML_SUCCESS = 0, NVML_CLOCK_MEM = 2, NVML_DEVICE_NAME_BUFFER_SIZE = 64 };
+    #define nvmlMemory_v2 ((unsigned int)sizeof(nvmlMemory_v2_t) | (2U << 24))
+  #endif
+  _Static_assert(sizeof(nvmlMemory_v2_t) == 40 && nvmlMemory_v2 == 0x02000028U &&
+                 offsetof(nvmlMemory_v2_t, total) == 8 && offsetof(nvmlMemory_v2_t, free) == 24,
+                 "unexpected NVML memory ABI");
+  _Static_assert(sizeof(nvmlProcessInfo_t) == 24 && offsetof(nvmlProcessInfo_t, usedGpuMemory) == 8,
+                 "unexpected NVML process ABI");
 #endif
 
 /* OS headroom backstop: see IDLETOKEN_OS_HEADROOM_BYTES in
@@ -77,7 +112,7 @@ static void ram_apply_os_headroom(idletoken_resource_report *r) {
     if (r->ram_usable > ceiling) r->ram_usable = ceiling;
 }
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(IDLETOKEN_CPU_PROBE_ONLY)
 /* ---- Windows GPU probe via runtime-loaded nvml.dll -----------------------
  * nvml.dll installs into System32 with the NVIDIA display driver, so a box
  * that has *only* the driver — no CUDA toolkit — can still probe its GPU.
@@ -99,6 +134,8 @@ typedef nvmlReturn_t (*fn_nvmlGetName)(nvmlDevice_t, char *, unsigned int);
 typedef nvmlReturn_t (*fn_nvmlGetCC)(nvmlDevice_t, int *, int *);
 typedef nvmlReturn_t (*fn_nvmlGetMem)(nvmlDevice_t, hai_nvmlMemory_t *);
 typedef nvmlReturn_t (*fn_nvmlGetDriver)(char *, unsigned int);
+typedef nvmlReturn_t (*fn_nvmlBusWidth)(nvmlDevice_t, unsigned int *);
+typedef nvmlReturn_t (*fn_nvmlMaxClock)(nvmlDevice_t, int, unsigned int *);
 
 static HMODULE nvml_load(void) {
     /* Test hook: pretend the driver is absent, so the "no driver" path can be
@@ -108,9 +145,12 @@ static HMODULE nvml_load(void) {
                         "NVML unavailable (forced by IDLETOKEN_FORCE_NO_NVML)\n");
         return NULL;
     }
-    HMODULE h = LoadLibraryA("nvml.dll");   /* default search hits System32 */
-    if (!h) h = LoadLibraryA(
-        "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll"); /* legacy */
+    /* Do not search the application directory, working directory or PATH
+     * for a driver DLL. Older installations may use the protected NVSMI path. */
+    HMODULE h = LoadLibraryExW(L"nvml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!h) h = LoadLibraryExW(
+        L"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll", NULL,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     return h;
 }
 
@@ -155,9 +195,13 @@ static int probe_gpu(idletoken_resource_report *r) {
         down(); FreeLibrary(nv);
         return -1;
     }
+    r->cuda_device_count = count;
     if (count > 1) {
-        fprintf(stderr, "idletoken-probe: %u GPUs visible; using device 0. "
-                        "Multi-GPU per node is out of scope for v0.1.\n", count);
+        /* The bundled adapters use CUDA ordinal zero in PCI order. NVML
+         * index zero need not refer to the same physical accelerator. */
+        fprintf(stderr, "idletoken-probe: %u CUDA devices, ambiguous ordinal\n", count);
+        down(); FreeLibrary(nv);
+        return -1;
     }
 
     nvmlDevice_t dev = NULL;
@@ -190,6 +234,14 @@ static int probe_gpu(idletoken_resource_report *r) {
     /* NVML answered, so this is an NVIDIA card whatever else fails below. */
     r->gpu_vendor = IDLETOKEN_GPU_VENDOR_NVIDIA;
 
+    /* Optional facts from the already-open driver. No CUDA context or
+     * memory benchmark. NVML_CLOCK_MEM has ABI value 2. */
+    fn_nvmlBusWidth width = (fn_nvmlBusWidth)(void *)GetProcAddress(nv, "nvmlDeviceGetMemoryBusWidth");
+    fn_nvmlMaxClock clock_max = (fn_nvmlMaxClock)(void *)GetProcAddress(nv, "nvmlDeviceGetMaxClockInfo");
+    unsigned int bits = 0, mhz = 0;
+    if (width && width(dev, &bits) == HAI_NVML_SUCCESS) r->memory_bus_bits = bits;
+    if (clock_max && clock_max(dev, 2, &mhz) == HAI_NVML_SUCCESS) r->memory_clock_max_mhz = mhz;
+
     /* Discrete Windows GPUs (RTX 5060 Ti / 2070) are never unified memory. */
     r->unified_memory = false;
 
@@ -217,7 +269,7 @@ static int probe_gpu(idletoken_resource_report *r) {
     FreeLibrary(nv);
     return 0;
 }
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(IDLETOKEN_CPU_PROBE_ONLY)
 /* ---- macOS GPU probe via Metal -------------------------------------------
  * Everything NVML answers on the other two platforms is either unavailable or
  * meaningless here, and the reasons differ per field:
@@ -231,16 +283,41 @@ static int probe_gpu(idletoken_resource_report *r) {
  *                            DOUBLE-COUNT: another app's Metal buffers are host
  *                            RAM, so probe_host has already subtracted them in
  *                            ram_used_other. Left at 0 deliberately.
- *   compute capability /
- *   driver version         — CUDA concepts with no Metal analogue. Left 0/"",
- *                            which is why idletoken_hw_check dispatches on
- *                            gpu_vendor before it looks at either.
+ *   compute capability     — CUDA only, left at 0.
+ *   driver version         — Metal ships with the OS. Approved Metal rules
+ *                            compare the numeric macOS ProductVersion. The
+ *                            kernel's build also binds measured results.
  *
  * Measured on the M4 / 16 GiB test machine (macOS 26.5):
  *   recommendedMaxWorkingSetSize = 11.84 GiB (74% of physical)
  *   maxBufferLength              =  8.88 GiB (55% of physical — a per-buffer
  *                                   cap, which is why ds4_metal.m splits the
  *                                   mapped model into views) */
+static void metal_release(char *out, size_t capacity, const char *key, bool product) {
+    size_t length = capacity;
+    if (sysctlbyname(key, out, &length, NULL, 0) || length < 2 || length > capacity ||
+        out[length - 1] || strlen(out) + 1 != length) {
+        out[0] = 0;
+        return;
+    }
+    if (!product) {
+        if (strspn(out, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") != length - 1)
+            out[0] = 0;
+        return;
+    }
+    /* Match the host's four numeric components. Never interpret Darwin's
+     * kernel release or its alphanumeric build as a macOS version. */
+    const char *at = out;
+    for (unsigned part = 0; part < 4; ++part) {
+        size_t digits = strspn(at, "0123456789");
+        if (!digits || digits > 5) break;
+        at += digits;
+        if (!*at) return;
+        if (*at++ != '.') break;
+    }
+    out[0] = 0;
+}
+
 static int probe_gpu(idletoken_resource_report *r) {
     /* Same test hook as the NVML paths: pretend the GPU is absent. */
     if (getenv("IDLETOKEN_FORCE_NO_NVML")) {
@@ -265,6 +342,10 @@ static int probe_gpu(idletoken_resource_report *r) {
     r->gpu_vendor = (g.apple_silicon && g.unified_memory)
                         ? IDLETOKEN_GPU_VENDOR_APPLE
                         : IDLETOKEN_GPU_VENDOR_UNKNOWN;
+    if (r->gpu_vendor == IDLETOKEN_GPU_VENDOR_APPLE) {
+        metal_release(r->driver_version, sizeof r->driver_version, "kern.osproductversion", true);
+        metal_release(r->metal_build, sizeof r->metal_build, "kern.osversion", false);
+    }
 
     r->vram_total      = g.recommended_working_set;
     r->vram_used_other = 0;   /* see the double-counting note above */
@@ -389,9 +470,12 @@ static int probe_gpu(idletoken_resource_report *r) {
         linux_nvml_close(&api);
         return -1;
     }
+    r->cuda_device_count = count;
     if (count > 1) {
-        fprintf(stderr, "idletoken-probe: %u GPUs visible; using device 0. "
-                        "Multi-GPU per node is out of scope for v0.1.\n", count);
+        fprintf(stderr, "idletoken-probe: %u CUDA devices, ambiguous ordinal\n", count);
+        api.shutdown();
+        linux_nvml_close(&api);
+        return -1;
     }
 
     nvmlDevice_t dev;
@@ -426,6 +510,15 @@ static int probe_gpu(idletoken_resource_report *r) {
             snprintf(r->driver_version, sizeof(r->driver_version), "%s", drv);
     }
 
+    /* As on Windows, these calls are optional even on a supported GPU. */
+    typedef nvmlReturn_t (*bus_fn)(nvmlDevice_t, unsigned int *);
+    typedef nvmlReturn_t (*clock_fn)(nvmlDevice_t, nvmlClockType_t, unsigned int *);
+    bus_fn width = (bus_fn)dlsym(api.library, "nvmlDeviceGetMemoryBusWidth");
+    clock_fn clock_max = (clock_fn)dlsym(api.library, "nvmlDeviceGetMaxClockInfo");
+    unsigned int bits = 0, mhz = 0;
+    if (width && width(dev, &bits) == NVML_SUCCESS) r->memory_bus_bits = bits;
+    if (clock_max && clock_max(dev, NVML_CLOCK_MEM, &mhz) == NVML_SUCCESS) r->memory_clock_max_mhz = mhz;
+
     /* Unified-memory detection: NVML doesn't expose this directly. Heuristic:
      * if the device name contains "GB10" (Grace-Blackwell) or if memory_total
      * matches host RAM order-of-magnitude AND nvmlDeviceGetMemoryInfo returns
@@ -435,7 +528,7 @@ static int probe_gpu(idletoken_resource_report *r) {
                          strstr(r->gpu_name, "GH200") != NULL ||
                          strstr(r->gpu_name, "Grace") != NULL);
 
-    nvmlMemory_v2_t mem;
+    nvmlMemory_v2_t mem = {0};
     mem.version = nvmlMemory_v2;
     st = api.get_mem(dev, &mem);
     if (st == NVML_SUCCESS) {
@@ -649,7 +742,10 @@ static int probe_disk(idletoken_resource_report *r, const char *dir) {
     if (!dir) return 0;
 #ifdef _WIN32
     ULARGE_INTEGER free_avail;
-    if (!GetDiskFreeSpaceExA(dir, &free_avail, NULL, NULL)) {
+    wchar_t *wdir = idletoken_win_utf8_to_wide(dir);
+    BOOL disk_ok = wdir && GetDiskFreeSpaceExW(wdir, &free_avail, NULL, NULL);
+    free(wdir);
+    if (!disk_ok) {
         fprintf(stderr, "idletoken-probe: GetDiskFreeSpaceEx(%s) failed\n", dir);
         return -1;
     }
@@ -687,9 +783,9 @@ int idletoken_resource_probe(idletoken_resource_report *out, const char *gguf_di
         out->vram_usable     = out->ram_usable;
     }
 
-    /* Test hooks (G-HW gate): pretend this machine has an older card / driver
-     * so the refusal paths can be exercised on hardware that is actually fine.
-     * Applied after the real probe so everything else stays truthful. */
+#if defined(IDLETOKEN_TEST_HARDWARE_OVERRIDES) && IDLETOKEN_TEST_HARDWARE_OVERRIDES
+    /* Dedicated probe tests only. Production inventory, startup checks and
+     * performance evidence must never trust inherited hardware claims. */
     {
         const char *fake_cc = getenv("IDLETOKEN_FAKE_CC");
         if (fake_cc && *fake_cc) {
@@ -740,6 +836,7 @@ int idletoken_resource_probe(idletoken_resource_report *out, const char *gguf_di
                 snprintf(out->gpu_name, sizeof(out->gpu_name), "Apple M-series (forced)");
         }
     }
+#endif
 
     return (r1 == 0 && r2 == 0 && r3 == 0) ? 0 : -1;
 }
@@ -748,12 +845,11 @@ int idletoken_resource_probe(idletoken_resource_report *out, const char *gguf_di
  * versions are NOT treated as too old: some virtualized/WSL stacks leave the
  * string empty while the driver works, and refusing a working machine over a
  * missing cosmetic field would be worse than the risk it guards. */
-static int driver_below_floor(const char *ver) {
+static int driver_below_floor(const char *ver, unsigned major, unsigned minor) {
     if (!ver || !*ver) return 0;
     unsigned mj = 0, mn = 0;
     if (sscanf(ver, "%u.%u", &mj, &mn) < 1) return 0;
-    if (mj != IDLETOKEN_MIN_DRIVER_MAJOR) return mj < IDLETOKEN_MIN_DRIVER_MAJOR;
-    return mn < IDLETOKEN_MIN_DRIVER_MINOR;
+    return mj < major || (mj == major && mn < minor);
 }
 
 idletoken_hw_status idletoken_hw_check(const idletoken_resource_report *r,
@@ -761,25 +857,18 @@ idletoken_hw_status idletoken_hw_check(const idletoken_resource_report *r,
     if (!r) return IDLETOKEN_HW_NO_GPU;
     #define SAY(...) do { if (reason && cap) snprintf(reason, cap, __VA_ARGS__); } while (0)
 
+    if (r->cuda_device_count > 1) {
+        SAY("Multiple NVIDIA devices were detected. This runtime cannot bind an exact CUDA target.");
+        return IDLETOKEN_HW_GPU_UNSUPPORTED;
+    }
+
     /* Apple Silicon: a different stack, so a different floor. Compute
      * capability and driver version below are CUDA concepts and are zero here;
      * running the NVIDIA checks on a Mac would refuse every Mac ever made. */
     if (r->gpu_vendor == IDLETOKEN_GPU_VENDOR_APPLE) {
-        /* Sealed before the size floor on purpose: "this Mac is too small" is
-         * the wrong sentence to tell someone whose Mac is plenty big. */
-        if (idletoken_macos_node_sealed()) {
-            /* Keep this under ~250 chars: every caller's `reason` buffer is
-             * 256, and the half that gets truncated is the actionable half. */
-            SAY("%s runs Metal, but macOS compute nodes are sealed in this build "
-                "(no numerical baseline of its own, no Metal kernels for small "
-                "models, unverified multi-Mac clusters). This Mac can still run "
-                "the client and control a Windows or Linux cluster.", r->gpu_name);
-            return IDLETOKEN_HW_MACOS_SEALED;
-        }
         if (r->vram_total < IDLETOKEN_MIN_APPLE_WORKING_SET_BYTES) {
-            SAY("%s can keep only %.1f GB resident for the GPU; IdleToken needs "
-                "at least %.0f GB (roughly an 8 GB Mac). This machine can still "
-                "run the client and control the cluster.",
+            SAY("%s has %.1f GiB available for the GPU. The bundled Metal "
+                "backend needs a working set of at least %.0f GiB.",
                 r->gpu_name, (double)r->vram_total / 1073741824.0,
                 (double)IDLETOKEN_MIN_APPLE_WORKING_SET_BYTES / 1073741824.0);
             return IDLETOKEN_HW_VRAM_TOO_SMALL;
@@ -795,41 +884,39 @@ idletoken_hw_status idletoken_hw_check(const idletoken_resource_report *r,
      * Apple Silicon unified memory. Say so instead of failing at load time. */
     if (r->gpu_vendor == IDLETOKEN_GPU_VENDOR_UNKNOWN && r->gpu_name[0] != '\0' &&
         r->cc_major == 0 && r->cc_minor == 0) {
-        SAY("%s is not a GPU IdleToken can compute on — it needs Apple Silicon "
-            "on macOS, or an NVIDIA card (RTX 20 series or newer) on Windows or Linux. "
-            "This machine can still run the client and control the cluster.",
-            r->gpu_name);
+        SAY("The bundled CUDA and Metal backends do not support %s.", r->gpu_name);
         return IDLETOKEN_HW_GPU_UNSUPPORTED;
     }
 
     if (r->gpu_name[0] == '\0' || (r->cc_major == 0 && r->cc_minor == 0)) {
-        SAY("no usable NVIDIA GPU detected. IdleToken needs an NVIDIA card "
-            "(RTX 20 series or newer) with the NVIDIA driver installed "
-            "(driver %d.%d or newer); install the driver from NVIDIA and start "
-            "IdleToken again.",
-            IDLETOKEN_MIN_DRIVER_MAJOR, IDLETOKEN_MIN_DRIVER_MINOR);
+        SAY("The bundled CUDA and Metal backends found no usable GPU.");
         return IDLETOKEN_HW_NO_GPU;
     }
-    if (r->cc_major < IDLETOKEN_MIN_CC_MAJOR ||
-        (r->cc_major == IDLETOKEN_MIN_CC_MAJOR && r->cc_minor < IDLETOKEN_MIN_CC_MINOR)) {
-        SAY("%s is compute capability %u.%u; IdleToken needs %d.%d or newer "
-            "(RTX 20 series / Turing and later). This card cannot serve layers.",
-            r->gpu_name, r->cc_major, r->cc_minor,
-            IDLETOKEN_MIN_CC_MAJOR, IDLETOKEN_MIN_CC_MINOR);
+    bool cuda12 = false;
+#if (!defined(__linux__) && !defined(_WIN32)) || defined(__x86_64__) || defined(_M_X64)
+    cuda12 = !r->unified_memory && r->gpu_vendor == IDLETOKEN_GPU_VENDOR_NVIDIA &&
+             ((r->cc_major == 6 && r->cc_minor <= 1) ||
+              (r->cc_major == 7 && r->cc_minor == 0));
+#endif
+    if (!cuda12 && (r->cc_major < IDLETOKEN_MIN_CC_MAJOR ||
+        (r->cc_major == IDLETOKEN_MIN_CC_MAJOR && r->cc_minor < IDLETOKEN_MIN_CC_MINOR))) {
+        SAY("%s has unsupported compute capability %u.%u. Use SM 7.5 or newer, "
+            "or an SM 6.0, 6.1 or 7.0 card on Windows or Linux x64.",
+            r->gpu_name, r->cc_major, r->cc_minor);
         return IDLETOKEN_HW_CC_TOO_LOW;
     }
-    if (driver_below_floor(r->driver_version)) {
-        SAY("NVIDIA driver %s is too old for this build; IdleToken needs %d.%d or "
-            "newer. Update the driver and start IdleToken again.",
-            r->driver_version, IDLETOKEN_MIN_DRIVER_MAJOR, IDLETOKEN_MIN_DRIVER_MINOR);
+    const unsigned major = cuda12 ? IDLETOKEN_CUDA12_DRIVER_MAJOR : IDLETOKEN_MIN_DRIVER_MAJOR;
+    const unsigned minor = cuda12 ? IDLETOKEN_CUDA12_DRIVER_MINOR : IDLETOKEN_MIN_DRIVER_MINOR;
+    if (driver_below_floor(r->driver_version, major, minor)) {
+        SAY("NVIDIA driver %s is too old for this CUDA build. Update the driver "
+            "to %u.%02u or newer.", r->driver_version, major, minor);
         return IDLETOKEN_HW_DRIVER_TOO_OLD;
     }
-    if (!r->unified_memory && r->vram_total > 0 &&
-        r->vram_total < IDLETOKEN_MIN_VRAM_BYTES) {
-        SAY("%s has %.1f GB of VRAM; IdleToken needs at least %.0f GB per machine "
-            "(CUDA context + workspace + one model layer).",
-            r->gpu_name, (double)r->vram_total / 1073741824.0,
-            (double)IDLETOKEN_MIN_VRAM_BYTES / 1073741824.0);
+    /* CUDA unified hosts report the size of the shared pool as vram_total.
+     * Metal has already been checked against its own working-set floor. */
+    if (r->vram_total < IDLETOKEN_MIN_VRAM_BYTES) {
+        SAY("%s reports %.2f GB of VRAM. The bundled CUDA backend needs at least %.0f GB.",
+            r->gpu_name, (double)r->vram_total / 1e9, (double)IDLETOKEN_MIN_VRAM_BYTES / 1e9);
         return IDLETOKEN_HW_VRAM_TOO_SMALL;
     }
     SAY("%s (cc %u.%u, driver %s) meets the hardware floor.",
@@ -911,18 +998,224 @@ static void json_str(const char *s) {
     putchar('"');
 }
 
+/* Stable local admission key. Do not include the hostname, serial numbers,
+ * free memory, user limits, disk path or an installation identity. A new plan
+ * must see the current availability even if this key has not changed. */
+static void inventory_text(idletoken_sha256_ctx *h, const char *s) {
+    idletoken_sha256_update(h, s, strlen(s) + 1);
+}
+
+/* A product family distinguishes CPUs with the same ISA and thread count.
+ * Never sample a current frequency, a serial, or the executing core on a
+ * heterogeneous CPU. Use a distinct unknown tag if the OS hides the family. */
+static void inventory_cpu_family(idletoken_sha256_ctx *h) {
+    char product[64] = "unknown-cpu-family";
+#if defined(__APPLE__) && defined(__aarch64__)
+    uint32_t family = 0;
+    size_t size = sizeof family;
+    if (!sysctlbyname("hw.cpufamily", &family, &size, NULL, 0) &&
+        size == sizeof family && family)
+        snprintf(product, sizeof product, "apple-%08x", (unsigned)family);
+#elif defined(__linux__) && defined(__aarch64__)
+    /* MIDR_EL1 exposes implementer, variant, architecture, part and revision.
+     * CPU 0 is fixed even if the current thread migrates between core types. */
+    FILE *midr = fopen("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1", "r");
+    if (midr) {
+        unsigned long long family;
+        char extra;
+        if (fscanf(midr, "%18llx %c", &family, &extra) == 1 && family && family <= UINT32_MAX)
+            snprintf(product, sizeof product, "arm-%08x", (unsigned)family);
+        fclose(midr);
+    }
+#elif defined(__x86_64__) && !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+    unsigned int max_leaf, vendor_b, vendor_c, vendor_d, version, b, c, d;
+    if (__get_cpuid(0, &max_leaf, &vendor_b, &vendor_c, &vendor_d) && max_leaf >= 1 &&
+        __get_cpuid(1, &version, &b, &c, &d) && version)
+        snprintf(product, sizeof product, "x86-%08x%08x%08x-%08x",
+                 vendor_b, vendor_d, vendor_c, version);
+#elif defined(_M_X64) && defined(_MSC_VER)
+    int vendor[4], model[4];
+    __cpuid(vendor, 0);
+    if (vendor[0] >= 1) {
+        __cpuid(model, 1);
+        if (model[0])
+            snprintf(product, sizeof product, "x86-%08x%08x%08x-%08x",
+                     (unsigned)vendor[1], (unsigned)vendor[3], (unsigned)vendor[2],
+                     (unsigned)model[0]);
+    }
+#endif
+    inventory_text(h, product);
+}
+
+static const char *inventory_os(void) {
+#ifdef _WIN32
+    return "windows";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "unknown";
+#endif
+}
+
+int idletoken_inventory(const idletoken_resource_report *r, idletoken_device_inventory *v) {
+    if (!r || !v) return -1;
+    memset(v, 0, sizeof *v);
+#if defined(__APPLE__)
+    v->abi = "darwin";
+#elif defined(_MSC_VER)
+    v->abi = "msvc";
+#elif defined(__GLIBC__) || defined(__MINGW32__)
+    v->abi = "gnu";
+#elif defined(__linux__)
+    v->abi = "musl";
+#else
+    v->abi = "unknown";
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    v->arch = "x64";
+    v->isa[v->isa_count++] = "sse2";
+  #if defined(__x86_64__) && !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+    /* Do not require a compiler-specific __cpu_model runtime. Check OSXSAVE
+     * before executing XGETBV, then require every register class the kernel
+     * must save. CPUID alone can falsely advertise usable AVX inside a VM. */
+    unsigned int a, b, c, d;
+    const unsigned int avx = bit_XSAVE | bit_OSXSAVE | bit_AVX;
+    if (__get_cpuid(1, &a, &b, &c, &d) && (c & avx) == avx) {
+        unsigned int xcr0, hi;
+        __asm__ volatile ("xgetbv" : "=a"(xcr0), "=d"(hi) : "c"(0));
+        (void)hi;
+        if ((xcr0 & 6u) == 6u) {
+            const int fma = (c & bit_FMA) != 0;
+            const int ext = __get_cpuid_count(7, 0, &a, &b, &c, &d);
+            v->isa[v->isa_count++] = "avx";
+            if (ext && (b & bit_AVX2)) v->isa[v->isa_count++] = "avx2";
+            if (fma) v->isa[v->isa_count++] = "fma";
+            if (ext && (b & bit_AVX512F) && (xcr0 & 0xe6u) == 0xe6u)
+                v->isa[v->isa_count++] = "avx512f";
+        }
+    }
+  #endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    v->arch = "arm64";
+  #if defined(__APPLE__)
+    v->isa[v->isa_count++] = "neon";
+    int dot = 0;
+    size_t size = sizeof dot;
+    if (!sysctlbyname("hw.optional.arm.FEAT_DotProd", &dot, &size, NULL, 0) && dot)
+        v->isa[v->isa_count++] = "dotprod";
+  #elif defined(__linux__)
+    const unsigned long caps = getauxval(AT_HWCAP);
+    if (caps & HWCAP_ASIMD) v->isa[v->isa_count++] = "neon";
+    #ifdef HWCAP_ASIMDDP
+    if (caps & HWCAP_ASIMDDP) v->isa[v->isa_count++] = "dotprod";
+    #endif
+  #elif defined(_WIN32) && defined(PF_ARM_NEON_INSTRUCTIONS_AVAILABLE)
+    if (IsProcessorFeaturePresent(PF_ARM_NEON_INSTRUCTIONS_AVAILABLE))
+        v->isa[v->isa_count++] = "neon";
+  #endif
+#else
+    v->arch = "unknown";
+#endif
+    if (r->cpu_count && r->ram_total) {
+        idletoken_compute_target *cpu = &v->devices[v->count++];
+        cpu->target_id = "cpu0";
+        cpu->kind = cpu->api = "cpu";
+        cpu->vendor = "generic";
+        cpu->driver = "";
+        cpu->memory_pool = "host";
+        cpu->memory_bytes = r->ram_total;
+        cpu->usable_bytes = r->ram_usable;
+        snprintf(cpu->architecture, sizeof cpu->architecture, "%s", v->arch);
+    }
+    const int cuda = r->gpu_vendor == IDLETOKEN_GPU_VENDOR_NVIDIA && r->cuda_device_count <= 1 &&
+                     r->cc_major && r->cc_minor <= 9;
+    const int metal = r->gpu_vendor == IDLETOKEN_GPU_VENDOR_APPLE && r->unified_memory;
+    if (r->gpu_name[0] && r->vram_total && (cuda || metal)) {
+        idletoken_compute_target *gpu = &v->devices[v->count++];
+        gpu->target_id = cuda ? "cuda0" : "metal0";
+        gpu->api = cuda ? "cuda" : "metal";
+        gpu->vendor = cuda ? "nvidia" : "apple";
+        gpu->kind = r->unified_memory ? "unified" : "discrete";
+        gpu->driver = r->driver_version;
+        gpu->memory_pool = r->unified_memory ? "host" : "gpu0";
+        gpu->memory_bytes = r->vram_total;
+        gpu->usable_bytes = r->vram_usable;
+        if (r->unified_memory && gpu->usable_bytes > r->ram_usable)
+            gpu->usable_bytes = r->ram_usable;
+        if (cuda) snprintf(gpu->architecture, sizeof gpu->architecture,
+                           "sm_%u", r->cc_major * 10u + r->cc_minor);
+        else snprintf(gpu->architecture, sizeof gpu->architecture, "apple7");
+    }
+    idletoken_sha256_ctx h;
+    uint8_t digest[32];
+    idletoken_sha256_init(&h);
+    inventory_text(&h, "idletoken-device-v2");
+    inventory_text(&h, inventory_os());
+    inventory_text(&h, v->abi);
+    inventory_text(&h, v->arch);
+    inventory_cpu_family(&h);
+    inventory_text(&h, r->gpu_name);
+    if (metal) {
+        inventory_text(&h, "metal-macos-build");
+        inventory_text(&h, r->metal_build);
+    }
+    idletoken_sha256_update(&h, &r->cpu_count, sizeof r->cpu_count);
+    /* An unavailable reading is encoded as zero, never substituted from a
+     * nominal board model. The clock is the reported maximum, not a sample. */
+    idletoken_sha256_update(&h, &r->memory_bus_bits, sizeof r->memory_bus_bits);
+    idletoken_sha256_update(&h, &r->memory_clock_max_mhz, sizeof r->memory_clock_max_mhz);
+    for (size_t i = 0; i < v->isa_count; ++i) inventory_text(&h, v->isa[i]);
+    for (size_t i = 0; i < v->count; ++i) {
+        const idletoken_compute_target *d = &v->devices[i];
+        inventory_text(&h, d->target_id);
+        inventory_text(&h, d->kind);
+        inventory_text(&h, d->api);
+        inventory_text(&h, d->vendor);
+        inventory_text(&h, d->architecture);
+        inventory_text(&h, d->driver);
+        inventory_text(&h, d->memory_pool);
+        idletoken_sha256_update(&h, &d->memory_bytes, sizeof d->memory_bytes);
+    }
+    idletoken_sha256_final(&h, digest);
+    for (size_t i = 0; i < sizeof digest; ++i)
+        snprintf(v->fingerprint + 2 * i, 3, "%02x", digest[i]);
+    return 0;
+}
+
+static void print_inventory(const idletoken_resource_report *r) {
+    idletoken_device_inventory v;
+    if (idletoken_inventory(r, &v)) return;
+    printf(",\"inventory\":{\"schema\":2,\"fingerprint\":\"%s\",\"arch\":\"%s\","
+           "\"abi\":\"%s\",\"isa\":[", v.fingerprint, v.arch, v.abi);
+    for (size_t i = 0; i < v.isa_count; ++i) {
+        if (i) putchar(',');
+        json_str(v.isa[i]);
+    }
+    fputs("],\"devices\":[", stdout);
+    for (size_t i = 0; i < v.count; ++i) {
+        const idletoken_compute_target *d = &v.devices[i];
+        if (i) putchar(',');
+        printf("{\"targetId\":\"%s\",\"kind\":\"%s\",\"api\":\"%s\","
+               "\"vendor\":\"%s\",\"architecture\":\"%s\",\"memoryPool\":\"%s\","
+               "\"memoryBytes\":%llu,\"usableBytes\":%llu,\"driver\":",
+               d->target_id, d->kind, d->api, d->vendor, d->architecture, d->memory_pool,
+               (unsigned long long)d->memory_bytes, (unsigned long long)d->usable_bytes);
+        json_str(d->driver);
+        putchar('}');
+    }
+    putchar(']');
+    if (r->gpu_vendor == IDLETOKEN_GPU_VENDOR_APPLE && r->unified_memory)
+        printf(",\"metalBuildKnown\":%s",
+               r->driver_version[0] && r->metal_build[0] ? "true" : "false");
+    putchar('}');
+}
+
 void idletoken_resource_print_json(const idletoken_resource_report *r) {
     fputs("{\"hostname\":", stdout);       json_str(r->hostname);
     fputs(",\"os\":", stdout);
-#ifdef _WIN32
-    json_str("windows");
-#elif defined(__linux__)
-    json_str("linux");
-#elif defined(__APPLE__)
-    json_str("macos");
-#else
-    json_str("unknown");
-#endif
+    json_str(inventory_os());
     fputs(",\"cpu_count\":", stdout);      printf("%u", r->cpu_count);
     fputs(",\"gpu_name\":", stdout);       json_str(r->gpu_name);
     /* Which GPU stack, so the client can label the node and pick the right
@@ -931,6 +1224,9 @@ void idletoken_resource_print_json(const idletoken_resource_report *r) {
     json_str(r->gpu_vendor == IDLETOKEN_GPU_VENDOR_NVIDIA ? "nvidia" :
              r->gpu_vendor == IDLETOKEN_GPU_VENDOR_APPLE  ? "apple"  : "unknown");
     printf(",\"cc_major\":%u,\"cc_minor\":%u", r->cc_major, r->cc_minor);
+    printf(",\"cuda_device_count\":%u", r->cuda_device_count);
+    printf(",\"memory_bus_bits\":%u,\"memory_clock_max_mhz\":%u",
+           r->memory_bus_bits, r->memory_clock_max_mhz);
     fputs(",\"driver_version\":", stdout); json_str(r->driver_version);
     {   /* Verdict travels with the numbers so the client can gate the UI on a
          * code instead of re-deriving the rule in TypeScript. */
@@ -963,5 +1259,6 @@ void idletoken_resource_print_json(const idletoken_resource_report *r) {
                r->unified_memory));
     printf(",\"ram_expert_measured\":%s", r->ram_pinnable > 0 ? "true" : "false");
     printf(",\"disk_avail\":%llu", (unsigned long long)r->disk_avail);
+    print_inventory(r);
     fputs("}\n", stdout);
 }

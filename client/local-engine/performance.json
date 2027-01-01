@@ -1,0 +1,131 @@
+{
+  "workload": null,
+  "records": [],
+  "researchPairs": [
+    {
+      "id": "20261227/gb10-flash",
+      "device": [
+        "linux",
+        "NVIDIA GB10",
+        12,
+        1,
+        "580.126.09",
+        true,
+        128430034944,
+        128430034944,
+        20,
+        0,
+        0
+      ],
+      "ramUsable": 115545133056,
+      "vramUsable": 115545133056,
+      "ctx": 131072,
+      "workload": {
+        "path": "local-api",
+        "concurrency": 1,
+        "outputTokens": 128,
+        "cache": "unreported",
+        "corpusSha256": "b4193e0426ca8b0abccc1091b9de98b6301f04d10ca813220ea5b12e1a2e9a0b"
+      },
+      "baseline": {
+        "key": "flash-basalt-ud-iq2-xs",
+        "quant": "UD-IQ2_XS",
+        "assets": [
+          "b6a694483e1b7b5608b573830874ebaac1134359/ae1b92ab1380088be37f2c0b9a436b4249fe93dce4a7978529d59da549bd8a8e"
+        ],
+        "buildSha256": "bb0a8b880d118b54238ae6a092bdcb74f05839545360c92849776731c3321bdb",
+        "configurationSha256": "1d6754062df31af6b1fa853364ba4314c6486980ce34ddca7db37e13eb2d61cd",
+        "samples": 5,
+        "inputMin": 1696,
+        "inputMax": 1849,
+        "firstIdResponses": 5,
+        "e2eP50Ms": 4360.342,
+        "e2eMadMs": 86.142,
+        "e2eP95Ms": 4511.572,
+        "compatibleConfigurationSha256": "3c96a81e02b7354d67efb461ff03b470a8a2f2e454cc3ea73aa17e915bfd0265"
+      },
+      "alternative": {
+        "key": "flash-strata-ud-iq2-xs",
+        "quant": "UD-IQ2_XS",
+        "assets": [
+          "f5d175de2cf7f720d45d6064019a81fcf056e986/91e8dc8f1428ce25d48fd1f711e4bf1f42215c5bac0f32eeb5608e6ec7ae91e9",
+          "f5d175de2cf7f720d45d6064019a81fcf056e986/11a67c82f54a9edf683d6b708062de78d803921a18a6cb2bf1dd55949b4ef9bd",
+          "f5d175de2cf7f720d45d6064019a81fcf056e986/05716382c280d999b81afff92b2d527fadbfd926ac225ffdc273f2d1d13331c6",
+          "a22a1744e85c17364dcc54a6a420af7135d4c7f6/d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f",
+          "a22a1744e85c17364dcc54a6a420af7135d4c7f6/2409575986f9ea24d455343eb469c0e6940def5edab1d1be503bb8eb4cc3b1b9"
+        ],
+        "buildSha256": "f6f62d30d222e7f84304a586f2884c3f9e405c81bda20d18ec7c0ef7e40e47d5",
+        "configurationSha256": "3e8612fb850e39e5183fadf494a68808e7e019e66b4a5eb04f31d23ec8b1a2aa",
+        "samples": 5,
+        "inputMin": 1696,
+        "inputMax": 1849,
+        "firstIdResponses": 5,
+        "e2eP50Ms": 3852.903,
+        "e2eMadMs": 172.794,
+        "e2eP95Ms": 4141.345,
+        "compatibleConfigurationSha256": "a17510febaa4b1016d989699822d117c2e47bada95ec8d965dd62c45bb6cf5e4"
+      }
+    },
+    {
+      "id": "20261227/rtx5060ti-muse",
+      "device": [
+        "windows",
+        "NVIDIA GeForce RTX 5060 Ti",
+        12,
+        0,
+        "610.88",
+        false,
+        17103323136,
+        68357140480,
+        20,
+        128,
+        14001
+      ],
+      "ramUsable": 40067432448,
+      "vramUsable": 15455830016,
+      "ctx": 131072,
+      "workload": {
+        "path": "local-api",
+        "concurrency": 1,
+        "outputTokens": 128,
+        "cache": "unreported",
+        "corpusSha256": "b4193e0426ca8b0abccc1091b9de98b6301f04d10ca813220ea5b12e1a2e9a0b"
+      },
+      "baseline": {
+        "key": "muse-stq250",
+        "quant": "STQ-2.50",
+        "assets": [
+          "7cfaedadfe876f23af60180c475714a3da9bebab/fcd33cf49ad1472da038bfe1ac203a44bf8358accbc50c67899dd73b681071ea"
+        ],
+        "buildSha256": "9858b53058cb57808cb44b49049cc90360767dee3efe430eceeefa06fdb1db65",
+        "configurationSha256": "9d7f0e584ceb4bc7e869fed235dcc606048397b31659eda90650d53dedb375e9",
+        "samples": 5,
+        "inputMin": 1369,
+        "inputMax": 1515,
+        "firstIdResponses": 5,
+        "e2eP50Ms": 4277.231,
+        "e2eMadMs": 153.668,
+        "e2eP95Ms": 4858.574,
+        "compatibleConfigurationSha256": "78274862937d7754c61a29f13eb127e40306bec8d8fbcf04b7f6ad4d5c81de16"
+      },
+      "alternative": {
+        "key": "muse-iq3xxs",
+        "quant": "GSQ-RCO-IQ3_XXS",
+        "assets": [
+          "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1/744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762",
+          "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1/c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076"
+        ],
+        "buildSha256": "a01624a319900f0c64a43fd232bf07168ea10ad6ce33cc13c3de205647a58556",
+        "configurationSha256": "9798ca3b25e3b45d88033f3021f2dab20adb990ab084ac3b9a5d9617e2132524",
+        "samples": 5,
+        "inputMin": 1358,
+        "inputMax": 1504,
+        "firstIdResponses": 4,
+        "e2eP50Ms": 1936.393,
+        "e2eMadMs": 261.926,
+        "e2eP95Ms": 2198.319,
+        "compatibleConfigurationSha256": "d916b91b0b7fe6e7855da7df2cc5cfc11f27487ee11fe7c084ee53211bceefba"
+      }
+    }
+  ]
+}

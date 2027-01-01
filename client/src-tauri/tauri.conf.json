@@ -1,61 +1,32 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "IdleToken",
-  "version": "0.1.94",
-  "identifier": "ai.idletoken.client",
+  "productName": "IdleToken Local",
+  "version": "0.1.95",
+  "identifier": "ai.idletoken.local",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
     "beforeDevCommand": "pnpm dev",
-    "beforeBuildCommand": "pnpm build:release"
+    "beforeBuildCommand": "pnpm build"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "IdleToken",
-        "width": 1040,
-        "height": 720,
-        "minWidth": 380,
-        "minHeight": 560,
-        "visible": false
-      }
-    ],
+    "windows": [{
+      "label": "main",
+      "title": "IdleToken",
+      "width": 1040,
+      "height": 720,
+      "minWidth": 380,
+      "minHeight": 560
+    }],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* https://idletoken.ai https://*.idletoken.ai; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'"
     }
   },
-  "plugins": {},
   "bundle": {
-    "active": true,
-    "publisher": "IdleToken",
-    "shortDescription": "Local AI inference and private LAN compute clusters",
-    "homepage": "https://idletoken.ai",
+    "active": false,
     "createUpdaterArtifacts": false,
-    "targets": "all",
-    "externalBin": [
-      "binaries/idletoken-worker",
-      "binaries/idletoken-coord",
-      "binaries/idletoken-platform-agent",
-      "binaries/idletoken-server",
-      "binaries/idletoken-rpc-server"
-    ],
-    "resources": [
-      "licenses/*"
-    ],
-    "linux": {
-      "rpm": {
-        "compression": {
-          "type": "none"
-        }
-      }
-    },
-    "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
-    ]
+    "externalBin": ["binaries/idletoken-coord"],
+    "resources": ["runtime/local/"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
   }
 }

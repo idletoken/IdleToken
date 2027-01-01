@@ -4,6 +4,7 @@
 #ifdef _WIN32
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <io.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,24 +15,11 @@
 #include "sys/file.h"
 #include "win_compat.h"
 
-int idletoken_win_require_utf8_paths(void) {
-    const UINT acp = GetACP();
-    if (acp != CP_UTF8) {
-        fprintf(stderr,
-                "idletoken/win: refuse: this executable is running with Windows "
-                "code page %u, not UTF-8 (65001). Its UTF-8 application manifest "
-                "is missing or unsupported, so model, cache, key, and socket paths "
-                "containing non-ASCII characters would be corrupted. Reinstall the "
-                "current IdleToken package on Windows 10 1903 or newer.\n",
-                (unsigned)acp);
-        return -1;
-    }
-    /* Console code pages do not control file APIs, but setting them makes the
-     * same UTF-8 paths readable in redirected/manual diagnostic output. */
-    SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
-    return 0;
-}
+/* The UTF-8 path contract used to live here as a code-page check that refused
+ * to start on Windows 10 < 1903. It now lives in win_utf8.c: argv/env are read
+ * as wide strings, the CRT runs with a UTF-8 locale, and Win32 calls convert
+ * to wide at the boundary, so the OS code page no longer decides whether the
+ * product can run. */
 
 /* --- parent-death: die with the launching client ------------------------- *
  * Windows analogue of Linux PR_SET_PDEATHSIG. The client supervisor spawns us
@@ -39,6 +27,34 @@ int idletoken_win_require_utf8_paths(void) {
  * SYNCHRONIZE handle to that process and a background thread waits on it, so a
  * crashed/SIGKILLed client never orphans the engine. Opt-in only: scripted
  * (nohup) deploys don't set the vars and must outlive their launching shell. */
+
+static HANDLE desktop_parent;
+
+static DWORD actual_parent(DWORD self) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry = {0};
+    entry.dwSize = sizeof entry;
+    DWORD parent = 0;
+    for (BOOL ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry)) {
+        if (entry.th32ProcessID == self) {
+            parent = entry.th32ParentProcessID;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    return parent;
+}
+
+static uint64_t created_at(HANDLE process) {
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
+    return ((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime;
+}
+
+int idletoken_desktop_parent_live(void) {
+    return !desktop_parent || WaitForSingleObject(desktop_parent, 0) == WAIT_TIMEOUT;
+}
 
 static DWORD WINAPI idletoken_parent_watch(LPVOID arg) {
     HANDLE parent = (HANDLE)arg;
@@ -49,19 +65,25 @@ static DWORD WINAPI idletoken_parent_watch(LPVOID arg) {
 
 void idletoken_die_with_parent(void) {
     if (!getenv("IDLETOKEN_DIE_WITH_PARENT")) return;
-    const char *ppid_s = getenv("IDLETOKEN_PARENT_PID");
-    if (!ppid_s || !*ppid_s) return;
-    DWORD ppid = (DWORD)strtoul(ppid_s, NULL, 10);
-    if (ppid == 0) return;
-
-    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, ppid);
+    const DWORD self = GetCurrentProcessId();
+    const DWORD ppid = actual_parent(self);
+    if (ppid <= 1 || ppid == self) ExitProcess(3);
+    /* Open only the actual parent's object. The original may already have
+     * exited before our first instruction, and its PID may be in use again.
+     * Reject a newer or ambiguous object, even when its number matches. */
+    HANDLE parent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ppid);
     if (!parent) { ExitProcess(0); return; } /* parent already gone/inaccessible */
-    if (WaitForSingleObject(parent, 0) == WAIT_OBJECT_0) { ExitProcess(0); }
+    if (!idletoken_parent_matches(getenv("IDLETOKEN_PARENT_PID"), ppid, self,
+            created_at(parent), created_at(GetCurrentProcess()))) {
+        CloseHandle(parent);
+        ExitProcess(3);
+    }
+    desktop_parent = parent;
+    if (!idletoken_desktop_parent_live()) ExitProcess(0);
 
     HANDLE t = CreateThread(NULL, 0, idletoken_parent_watch, parent, 0, NULL);
-    if (t) CloseHandle(t); /* detached; `parent` stays open for the wait thread */
-    /* If the thread couldn't start, we simply forgo parent-death — no orphan
-     * risk beyond what the client's graceful-exit hook already covers. */
+    if (!t) { CloseHandle(parent); ExitProcess(3); }
+    CloseHandle(t); /* detached; parent stays open for the wait thread */
 }
 
 /* --- firewall: report what a hand-run needs, do not provision it ------------ *
@@ -251,21 +273,9 @@ FILE *fmemopen(void *buf, size_t size, const char *mode) {
     return fp;
 }
 
-/* --- setenv / unsetenv ----------------------------------------------------
- * _putenv_s always overwrites, so honour `overwrite` by checking first. Setting
- * an empty value is how MSVCRT deletes a variable, which is exactly what
- * unsetenv wants. */
-
-int setenv(const char *name, const char *value, int overwrite) {
-    if (!name || !*name || strchr(name, '=')) return -1;
-    if (!overwrite && getenv(name)) return 0;
-    return _putenv_s(name, value ? value : "") == 0 ? 0 : -1;
-}
-
-int unsetenv(const char *name) {
-    if (!name || !*name || strchr(name, '=')) return -1;
-    return _putenv_s(name, "") == 0 ? 0 : -1;
-}
+/* setenv / unsetenv live in win_utf8.c: they must convert UTF-8 to UTF-16 and
+ * call SetEnvironmentVariableW, because the ANSI environment block cannot
+ * carry the paths the engine now handles. */
 
 unsigned sleep(unsigned seconds) {
     Sleep(seconds * 1000u);

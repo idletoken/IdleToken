@@ -1,23 +1,33 @@
-import React from "react";
-import ReactDOM from "react-dom/client";
-import App from "./App";
-import { hydrateSecrets } from "./secrets";
+import { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
 import "./fonts.css";
 import "./styles.css";
+import { App } from "./App";
+import { LangContext, type Lang } from "./i18n";
 
-// The platform session no longer lives in localStorage (audit A-P2-2), so it
-// has to be read from the host process before anything renders. It must be
-// BEFORE, not in an effect: `AuthProvider.currentSession()` is synchronous and
-// App reads it in its initial state, so a later hydration would leave a signed-
-// in user looking signed out until something else happened to re-render.
-//
-// One round trip over IPC, no network. A failure inside hydrateSecrets is
-// already swallowed there (it falls back to an empty store, i.e. signed out),
-// so the app starts either way rather than showing a blank window.
-void hydrateSecrets().finally(() => {
-  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-    <React.StrictMode>
-      <App />
-    </React.StrictMode>
-  );
-});
+const localeKey = "idletoken.local.language";
+function initialLanguage(): Lang {
+  try {
+    const saved = localStorage.getItem(localeKey);
+    if (saved === "en" || saved === "zh") return saved;
+  } catch { /* Fall back to the OS language. */ }
+  return navigator.language.startsWith("zh") ? "zh" : "en";
+}
+
+function Desktop() {
+  const [lang, setLang] = useState(initialLanguage);
+  useEffect(() => {
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem(localeKey, lang); } catch { /* Use this session only. */ }
+  }, [lang]);
+  useEffect(() => {
+    const query = matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => { document.documentElement.dataset.theme = query.matches ? "dark" : "light"; };
+    apply();
+    query.addEventListener("change", apply);
+    return () => query.removeEventListener("change", apply);
+  }, []);
+  return <LangContext.Provider value={{ lang, setLang }}><App /></LangContext.Provider>;
+}
+
+createRoot(document.getElementById("root")!).render(<Desktop />);

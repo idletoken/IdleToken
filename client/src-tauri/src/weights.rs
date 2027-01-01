@@ -1,36 +1,9 @@
-//! Weight fetching -- the client-side counterpart of `scripts/model_fetch.sh`.
+//! Desktop model downloads. The native deployment job selects a package and
+//! checks every path, revision, size and digest against the pinned catalog.
 //!
-//! # Why this code lives here rather than in the engine or in that script
-//!
-//! - **Not the script**: `model_fetch.sh` is bash plus curl. The great majority
-//!   of compute nodes run Windows, which has neither bash nor a guaranteed curl.
-//!   The product promises "you never touch a command line", yet the only path to
-//!   the weights would sit in a script Windows cannot run.
-//! - **Not the engine**: the engine's HTTP client is a raw socket, and both
-//!   `idletoken_http.h` and `weights.c` state **no TLS** -- by design it speaks
-//!   only within the LAN (nodes pull shards from each other over HTTP Range).
-//!   huggingface.co and its mirrors are HTTPS.
-//!
-//! So it lands in the client, where TLS is already available on the Rust side.
-//!
-//! # Relationship to model_fetch.sh
-//!
-//! Behaviour is deliberately identical (endpoint preference order, Range resumption,
-//! size validation, an actionable reason for each of the three failure classes),
-//! so a file the script half-downloaded can be finished by the client and vice
-//! versa. **The one intentional divergence**: this downloads to `<file>.part` and
-//! renames only on completion. A partial file never occupies the final name --
-//! otherwise the next startup would try to load it as complete weights, and that
-//! failure lands far from its cause. (The same discipline appears in
-//! `ops/db-backup.sh`: rename only after verification.)
-//!
-//! # Who parses the manifest
-//!
-//! **The front end.** It already `import`s `models/*.json`, so it resolves `repo`,
-//! `file` and the expected byte count and passes them in. The Rust side
-//! **deliberately does not maintain a second model registry** -- this repo has
-//! already been bitten by hand-maintained copies drifting apart
-//! (`model_manifest_check.py` exists for exactly that reason).
+//! Reuse local files before Hugging Face, HF Mirror and finally ModelScope.
+//! The last source requires its own matching revision. All sources share the
+//! pinned .part prefix. Publish only after full verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -43,41 +16,58 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
-/// Default endpoint order: the origin first, then the mirror. **Probe, do not
-/// guess** -- the same machine may reach HF through a VPN today and not tomorrow,
-/// and silently hanging for 30 minutes is the worst possible answer.
-const DEFAULT_ENDPOINTS: &[&str] = &["https://huggingface.co", "https://hf-mirror.com"];
-
-/// Downloads in progress: id -> (the `.part` being written, cancellation flag).
-static ACTIVE: Mutex<Vec<(String, PathBuf, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
-
-fn register(id: &str, part: PathBuf) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let mut a = ACTIVE.lock().unwrap();
-    a.retain(|(k, _, _)| k != id);
-    a.push((id.to_string(), part, flag.clone()));
-    flag
+mod conversions;
+pub(crate) mod lock;
+mod profile;
+mod sources;
+pub(crate) use lock::DirectoryLock;
+pub(crate) use profile::{inventory, prepare_profile, Inventory};
+/// A single lock protects the complete split set until the task exits.
+/// Cancellation marks the task but does not prematurely release the files.
+struct ActiveTransfer {
+    id: String,
+    paths: BTreeSet<PathBuf>,
+    cancel: Arc<AtomicBool>,
 }
 
-/// Is a download with this id still running? An entry lives until the task
-/// actually exits, so "still winding down after a cancel" counts as active —
-/// which is exactly what the caller must not race against.
-fn is_active(id: &str) -> bool {
-    ACTIVE.lock().unwrap().iter().any(|(k, _, _)| k == id)
+static ACTIVE: Mutex<Vec<ActiveTransfer>> = Mutex::new(Vec::new());
+
+pub(crate) fn register(id: &str, paths: BTreeSet<PathBuf>) -> Result<Arc<AtomicBool>, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    register_with(id, paths, cancel.clone())?;
+    Ok(cancel)
 }
 
-/// Is any download — under ANY id — already writing this `.part`? The per-id
-/// guard cannot see a second writer that arrives under a different id (the
-/// UI-test oracles run real downloads under their own ids), and two writers on
-/// one file is the 2026-08-10 corruption all over again. Best-effort: two
-/// spellings of the same directory can slip past a path comparison, but every
-/// caller in this codebase builds the path the same way.
-fn is_active_part(part: &Path) -> bool {
-    ACTIVE.lock().unwrap().iter().any(|(_, p, _)| p == part)
+fn register_with(id: &str, paths: BTreeSet<PathBuf>, cancel: Arc<AtomicBool>) -> Result<(), String> {
+    // Canonicalize only the parent, never a leaf symlink. A selected folder
+    // can also be addressed through a junction or an OS temporary alias.
+    let paths: BTreeSet<_> = paths.into_iter().map(|p| {
+        for parent in p.ancestors().skip(1) {
+            if let Ok(dir) = parent.canonicalize() {
+                return dir.join(p.strip_prefix(parent).expect("ancestor is a prefix"));
+            }
+        }
+        p
+    }).collect();
+    let mut active = ACTIVE.lock().unwrap();
+    if active.iter().any(|task| task.id == id || !task.paths.is_disjoint(&paths)) {
+        return Err("This file is still in use. Wait for the previous transfer to stop.".into());
+    }
+    active.push(ActiveTransfer { id: id.into(), paths, cancel });
+    Ok(())
 }
 
-fn unregister(id: &str) {
-    ACTIVE.lock().unwrap().retain(|(k, _, _)| k != id);
+pub(crate) fn unregister(id: &str) {
+    ACTIVE.lock().unwrap().retain(|task| task.id != id);
+}
+
+struct Reservation(String);
+impl Drop for Reservation {
+    fn drop(&mut self) { unregister(&self.0); }
+}
+
+fn pinned(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Complete, partial or absent. The front end uses this to decide what the
@@ -92,6 +82,8 @@ pub struct WeightsState {
     complete: bool,
     /// Bytes already on disk (from the complete file or the .part, whichever exists).
     have_bytes: u64,
+    /// Only a .part can be resumed. A short final file is not a prefix.
+    partial_bytes: u64,
     /// The file has passed the SHA-256 gate against the hash the caller expects
     /// (or no hash is expected — an unpinned manifest has nothing to verify).
     /// `complete && !verified` means: run `weights_verify` before serving.
@@ -149,9 +141,19 @@ pub fn weights_state(
     file: String,
     expect_bytes: u64,
     expect_sha256: String,
-) -> WeightsState {
+) -> Result<WeightsState, String> {
+    if !crate::local_package::asset(&file)
+        .is_some_and(|a| a.bytes == expect_bytes && a.sha256 == expect_sha256)
+    {
+        return Err("[WEIGHTS_ASSET_INVALID] Unknown catalog file or pin".into());
+    }
+    Ok(inspect_file(dest_dir, file, expect_bytes, expect_sha256))
+}
+
+fn inspect_file(dest_dir: String, file: String, expect_bytes: u64, expect_sha256: String) -> WeightsState {
     let final_path = PathBuf::from(&dest_dir).join(&file);
     let part_path = part_of(&final_path);
+    let curated = crate::local_package::asset(&file);
     let final_len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     let part_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     // A `.part` present means last time did not finish (the download path renames
@@ -159,19 +161,46 @@ pub fn weights_state(
     // Otherwise: the final file exists and is no smaller than the lower bound.
     // expect_bytes==0 means the manifest does not state it, and then "it exists,
     // so it is complete" is the best judgment we can offer.
-    let complete =
-        part_len == 0 && final_len > 0 && (expect_bytes == 0 || final_len >= expect_bytes);
+    let complete = if let Some(asset) = &curated {
+        !part_path.exists() && final_len == asset.bytes
+            && check_destination(Path::new(&dest_dir), &file).is_ok()
+    } else {
+        part_len == 0 && final_len > 0 && (expect_bytes == 0 || final_len >= expect_bytes)
+    };
     // Cheap check only — this command must stay instant, so it consults the
     // marker written by a past verification, never the file contents. A
     // complete-but-unverified file is the caller's cue to run weights_verify.
-    let verified =
-        complete && (expect_sha256.is_empty() || marker_matches(&final_path, &expect_sha256));
+    let verified = complete && match curated {
+        Some(a) => a.sha256 == expect_sha256 && marker_matches(&final_path, &a.sha256),
+        None => expect_sha256.is_empty() || marker_matches(&final_path, &expect_sha256),
+    };
     WeightsState {
         path: final_path.to_string_lossy().into_owned(),
         complete,
         have_bytes: if final_len > 0 { final_len } else { part_len },
+        partial_bytes: part_len,
         verified,
     }
+}
+
+/// One bounded, read-only pass over the curated candidates. No directory
+/// walk, legacy-file adoption, hash computation, or network access.
+#[tauri::command]
+pub async fn catalog_files(
+    dir: String,
+    files: Vec<(String, u64, String)>,
+) -> Result<Vec<WeightsState>, String> {
+    if files.len() > 4096 || files.iter().any(|(name, _, _)| {
+        name.is_empty() || Path::new(name).components().any(|c| !matches!(c, Component::Normal(_)))
+    }) {
+        return Err("Invalid model bundle".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = if dir.is_empty() { weights_default_dir() } else { dir };
+        files.into_iter().map(|(file, size, sha)| {
+            weights_state(root.clone(), file, size, sha)
+        }).collect::<Result<Vec<_>, String>>()
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Request cancellation of a download. The `.part` already on disk is kept, and
@@ -179,9 +208,9 @@ pub fn weights_state(
 #[tauri::command]
 pub fn weights_cancel(id: String) -> bool {
     let a = ACTIVE.lock().unwrap();
-    match a.iter().find(|(k, _, _)| *k == id) {
-        Some((_, _, flag)) => {
-            flag.store(true, Ordering::SeqCst);
+    match a.iter().find(|task| task.id == id) {
+        Some(task) => {
+            task.cancel.store(true, Ordering::SeqCst);
             true
         }
         None => false,
@@ -208,7 +237,7 @@ fn marker_of(final_path: &Path) -> PathBuf {
 /// only markers trigger one real verification when upgrading. This avoids
 /// trusting a replaced or edited weight file with a stale neighboring marker.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-struct WeightFingerprint {
+pub(crate) struct WeightFingerprint {
     bytes: u64,
     modified_secs: u64,
     modified_nanos: u32,
@@ -222,70 +251,193 @@ struct WeightVerification {
     file: WeightFingerprint,
 }
 
-fn weight_fingerprint(path: &Path) -> Result<WeightFingerprint, String> {
-    let md = fs::metadata(path).map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
-    if !md.is_file() {
-        return Err(format!(
-            "weights are not a regular file: {}",
-            path.display()
-        ));
-    }
-    let modified = md
-        .modified()
+fn modified_time(md: &fs::Metadata) -> Result<Duration, String> {
+    md.modified()
         .map_err(|e| format!("cannot read file timestamp: {e}"))?
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("invalid file timestamp: {e}"))?;
+        .map_err(|e| format!("invalid file timestamp: {e}"))
+}
+
+// Observe identity, content time and metadata change time on the same object.
+// A rename may update the change time, but must preserve the file ID, length
+// and last write time. A reused path alone never carries a successful hash.
+fn observe_weight(path: &Path) -> Result<(WeightFingerprint, Duration), String> {
+    #[cfg(windows)]
+    let (md, identity, changed) = lock::weight_file(path)?;
+    #[cfg(not(windows))]
+    let md = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if !md.is_file() || metadata_is_link(&md) {
+        return Err(format!("weights are not a regular file: {}", path.display()));
+    }
+    let modified = modified_time(&md)?;
     #[cfg(unix)]
-    let identity = {
+    let (identity, changed) = {
         use std::os::unix::fs::MetadataExt;
-        format!(
-            "{}:{}:{}:{}",
-            md.dev(),
-            md.ino(),
-            md.ctime(),
-            md.ctime_nsec()
+        if md.ino() == 0 || md.ctime() < 0 || !(0..1_000_000_000).contains(&md.ctime_nsec()) {
+            return Err("invalid weight identity".into());
+        }
+        (
+            format!("{}:{}:{}:{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()),
+            Duration::new(md.ctime() as u64, md.ctime_nsec() as u32),
         )
     };
-    #[cfg(windows)]
-    let identity = {
-        use std::os::windows::fs::MetadataExt;
-        format!("{}:{}", md.creation_time(), md.file_attributes())
-    };
     #[cfg(not(any(unix, windows)))]
-    let identity = format!("{:?}", md.created().ok());
-    Ok(WeightFingerprint {
+    let (identity, changed) = (format!("{:?}", md.created().ok()), modified);
+    Ok((WeightFingerprint {
         bytes: md.len(),
         modified_secs: modified.as_secs(),
         modified_nanos: modified.subsec_nanos(),
         identity,
-    })
+    }, changed))
+}
+
+pub(crate) fn weight_fingerprint(path: &Path) -> Result<WeightFingerprint, String> {
+    observe_weight(path).map(|(file, _)| file)
+}
+
+impl WeightFingerprint {
+    fn same_object(&self, other: &Self) -> bool {
+        self.identity.split(':').take(2).eq(other.identity.split(':').take(2))
+    }
+
+    fn same_rename(&self, other: &Self) -> bool {
+        self.same_object(other)
+            && self.bytes == other.bytes
+            && self.modified_secs == other.modified_secs
+            && self.modified_nanos == other.modified_nanos
+    }
+
+    // An ordinary write can leave both clocks unchanged within a filesystem
+    // tick. Observe a later change-time tick on the same volume. A preserved
+    // (even future) mtime must not alias the receipt timestamp either.
+    fn separate_tick(&self, changed: Duration, receipt: Duration) -> bool {
+        receipt > changed
+            && (receipt.as_secs(), receipt.subsec_nanos()) != (self.modified_secs, self.modified_nanos)
+    }
+}
+
+pub(crate) fn verified_local_asset(root: &Path, file: &str, bytes: u64, digest: &str) -> bool {
+    let path = root.join(file);
+    check_destination(root, file).is_ok()
+        && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == bytes)
+        && !part_of(&path).exists() && marker_matches(&path, digest)
+}
+
+fn cached_fingerprint(path: &Path, digest: &str) -> Option<WeightFingerprint> {
+    let receipt = marker_of(path);
+    let md = fs::symlink_metadata(&receipt).ok()?;
+    if !md.is_file() || metadata_is_link(&md) || md.len() > 4096 {
+        return None;
+    }
+    let stamp = modified_time(&md).ok()?;
+    let raw = fs::read(&receipt).ok()?;
+    let marker: WeightVerification = serde_json::from_slice(&raw).ok()?;
+    if marker.version != 1 || !marker.sha256.eq_ignore_ascii_case(digest) {
+        return None;
+    }
+    let (file, changed) = observe_weight(path).ok()?;
+    (file == marker.file && file.separate_tick(changed, stamp)).then_some(file)
 }
 
 fn marker_matches(path: &Path, digest: &str) -> bool {
-    let Ok(raw) = fs::read(marker_of(path)) else {
-        return false;
-    };
-    let Ok(marker) = serde_json::from_slice::<WeightVerification>(&raw) else {
-        return false;
-    };
-    marker.version == 1
-        && marker.sha256.eq_ignore_ascii_case(digest)
-        && weight_fingerprint(path)
-            .map(|file| file == marker.file)
-            .unwrap_or(false)
+    cached_fingerprint(path, digest).is_some()
 }
 
-fn write_verified_marker(path: &Path, digest: &str) -> Result<(), String> {
+const VERIFY_CHANGED: &str =
+    "[WEIGHTS_CHANGED_DURING_VERIFY] weights changed during verification; check them again";
+const RECEIPT_UNAVAILABLE: &str = "DISK_UNAVAILABLE";
+
+// The OS assigns the time. Never choose a timestamp to manufacture a match.
+// Close the writer first (Windows), and retry only on a clock collision.
+// The bounded delay is on the verification worker, never in a catalog scan.
+fn after_file_tick(
+    path: &Path,
+    file: &WeightFingerprint,
+    changed: Duration,
+    contents: &[u8],
+    cancel: &AtomicBool,
+) -> Result<tempfile::TempPath, String> {
+    let parent = path.parent().ok_or(RECEIPT_UNAVAILABLE)?;
+    let start = Instant::now();
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("verification cancelled".into());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| RECEIPT_UNAVAILABLE)?;
+        tmp.write_all(contents).map_err(|_| RECEIPT_UNAVAILABLE)?;
+        if !contents.is_empty() {
+            tmp.as_file().sync_all().map_err(|_| RECEIPT_UNAVAILABLE)?;
+        }
+        let closed = tmp.into_temp_path();
+        let md = fs::symlink_metadata(&closed).map_err(|_| RECEIPT_UNAVAILABLE)?;
+        if !md.is_file() || metadata_is_link(&md) || md.len() != contents.len() as u64 {
+            return Err(VERIFY_CHANGED.into());
+        }
+        if file.separate_tick(changed, modified_time(&md)?) {
+            return Ok(closed);
+        }
+        if start.elapsed() >= Duration::from_millis(2200) {
+            return Err(RECEIPT_UNAVAILABLE.into());
+        }
+        drop(closed);
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(50));
+    }
+}
+
+// Separate recent writes from the start of the hash as well as publication.
+// Component checks use stable_file_sha256 directly and never write a probe.
+fn verify_weight_bytes(
+    path: &Path,
+    id: &str,
+    cancel: &AtomicBool,
+    emit: &dyn Fn(serde_json::Value),
+) -> Result<(String, WeightFingerprint), String> {
+    let (before, changed) = observe_weight(path)?;
+    drop(after_file_tick(path, &before, changed, &[], cancel)?);
+    let digest = file_sha256(path, id, cancel, emit)?;
+    if before != weight_fingerprint(path)? {
+        return Err(VERIFY_CHANGED.into());
+    }
+    Ok((digest, before))
+}
+
+fn publish_receipt(
+    path: &Path,
+    digest: &str,
+    verified: &WeightFingerprint,
+    renamed: bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let (file, changed) = observe_weight(path)?;
+    if !(file == *verified || (renamed && file.same_rename(verified))) {
+        return Err(VERIFY_CHANGED.into());
+    }
     let marker = WeightVerification {
         version: 1,
         sha256: digest.to_ascii_lowercase(),
-        file: weight_fingerprint(path)?,
+        file,
     };
     let encoded = serde_json::to_vec(&marker).map_err(|e| e.to_string())?;
-    fs::write(marker_of(path), encoded).map_err(|e| e.to_string())
+    let tmp = after_file_tick(path, &marker.file, changed, &encoded, cancel)?;
+    if marker.file != weight_fingerprint(path)? {
+        return Err(VERIFY_CHANGED.into());
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err("verification cancelled".into());
+    }
+    tmp.persist(marker_of(path)).map_err(|_| RECEIPT_UNAVAILABLE)?;
+    Ok(())
 }
 
-fn stable_file_sha256(
+#[cfg(test)]
+fn write_verified_marker(path: &Path, digest: &str) -> Result<(), String> {
+    publish_receipt(path, digest, &weight_fingerprint(path)?, false, &AtomicBool::new(false))
+}
+
+pub(crate) fn stable_file_sha256(
     path: &Path,
     id: &str,
     cancel: &AtomicBool,
@@ -294,10 +446,7 @@ fn stable_file_sha256(
     let before = weight_fingerprint(path)?;
     let digest = file_sha256(path, id, cancel, emit)?;
     if before != weight_fingerprint(path)? {
-        return Err(
-            "[WEIGHTS_CHANGED_DURING_VERIFY] weights changed during verification; check them again"
-                .into(),
-        );
+        return Err(VERIFY_CHANGED.into());
     }
     Ok(digest)
 }
@@ -351,10 +500,8 @@ fn file_sha256(
 
 /// The single gate between "bytes on disk" and "a file this client will serve":
 /// when the manifest pins a hash, nothing is promoted to the final name without
-/// matching it. A mismatch deletes the bytes — a file that is provably not the
-/// curated model has no legitimate next use, and keeping it around is how a
-/// corrupt download gets served "just to check something" (decision 2026-08-15:
-/// fail red, no automatic retry; recovery is a fresh download).
+/// matching it. A damaged shard is removed from the resume path. No final
+/// file is ever overwritten, and unrelated shards stay usable.
 fn promote_verified(
     part_path: &Path,
     final_path: &Path,
@@ -363,20 +510,32 @@ fn promote_verified(
     cancel: &AtomicBool,
     emit: &dyn Fn(serde_json::Value),
 ) -> Result<(), String> {
-    if !expect_sha256.is_empty() {
-        let got = stable_file_sha256(part_path, id, cancel, emit)?;
+    let verified = if !expect_sha256.is_empty() {
+        let (got, file) = verify_weight_bytes(part_path, id, cancel, emit)?;
         if !got.eq_ignore_ascii_case(expect_sha256) {
-            let _ = fs::remove_file(part_path);
+            profile::quarantine(part_path)?;
             return Err(format!(
-                "[WEIGHTS_SHA256_MISMATCH] the downloaded file does not match the curated model (got {got}, manifest says {expect_sha256}). The file was deleted; download it again."
+                "[WEIGHTS_SHA256_MISMATCH] The downloaded file does not match the curated model (got {got}, manifest says {expect_sha256}). The damaged shard was isolated."
             ));
         }
+        Some(file)
+    } else {
+        None
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled (partial file preserved)".into());
     }
-    fs::rename(part_path, final_path)
-        .map_err(|e| format!("rename failed for {}: {e}", final_path.display()))?;
-    if !expect_sha256.is_empty() {
-        // Best effort: a missing marker only costs a one-time re-verification.
-        let _ = write_verified_marker(final_path, expect_sha256);
+    // A prior installation (or a user copy) must survive a racing rename.
+    let temp = tempfile::TempPath::try_from_path(part_path)
+        .map_err(|_| "[WEIGHTS_ASSET_INVALID] Missing verified partial")?;
+    if let Err(e) = temp.persist_noclobber(final_path) {
+        let _ = e.path.keep();
+        return Err("[WEIGHTS_FILE_CONFLICT] Cannot promote without overwriting an existing file".into());
+    }
+    if let Some(file) = verified {
+        // Keep the promoted file. A retry after restoring write access can
+        // verify it locally without fetching any shard a second time.
+        publish_receipt(final_path, expect_sha256, &file, true, cancel)?;
     }
     Ok(())
 }
@@ -394,20 +553,18 @@ fn ensure_final_verified(
     if expect_sha256.is_empty() {
         return Ok(());
     }
-    let marker = marker_of(final_path);
     if marker_matches(final_path, expect_sha256) {
         return Ok(());
     }
-    let got = stable_file_sha256(final_path, id, cancel, emit)?;
+    let (got, file) = verify_weight_bytes(final_path, id, cancel, emit)?;
     if !got.eq_ignore_ascii_case(expect_sha256) {
-        let _ = fs::remove_file(final_path);
-        let _ = fs::remove_file(&marker);
-        return Err(format!(
-            "[WEIGHTS_SHA256_MISMATCH] the file on disk does not match the curated model (got {got}, manifest says {expect_sha256}). The file was deleted; download it again."
-        ));
+        // The final path may belong to a different approved revision.
+        // Keep even unrecognized bytes intact until the user removes them.
+        return Err("[WEIGHTS_FILE_CONFLICT] Existing file does not match this revision".into());
     }
-    let _ = write_verified_marker(final_path, expect_sha256);
-    Ok(())
+    // A missing receipt would be mistaken for a concurrent replacement
+    // and cause a second full pass over the same multi-GB file.
+    publish_receipt(final_path, expect_sha256, &file, false, cancel)
 }
 
 /// One logical model sitting in the model folder. A split GGUF is one row,
@@ -436,14 +593,14 @@ struct StoredWeightGroup {
 }
 
 #[cfg(windows)]
-fn metadata_is_link(md: &fs::Metadata) -> bool {
+pub(crate) fn metadata_is_link(md: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     md.file_type().is_symlink() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[cfg(not(windows))]
-fn metadata_is_link(md: &fs::Metadata) -> bool {
+pub(crate) fn metadata_is_link(md: &fs::Metadata) -> bool {
     md.file_type().is_symlink()
 }
 
@@ -490,6 +647,42 @@ fn split_gguf_key(rel: &str) -> Option<(String, u32, u32)> {
     Some((key, part, total))
 }
 
+// Only directories created by the bundled converter belong to a model.
+// A similarly named user folder, junction or symlink is never a deletion target.
+fn prepared_cache(path: &Path) -> Option<PathBuf> {
+    if !crate::local_package::owns_cache(path) {
+        return None;
+    }
+    let cache = append_suffix(path, ".it-cache");
+    let marker = cache.join(".idletoken-prepared");
+    let dir = fs::symlink_metadata(&cache).ok()?;
+    if !dir.is_dir() || !owned_by_user(&dir) || metadata_is_link(&dir) {
+        return None;
+    }
+    let md = fs::symlink_metadata(&marker).ok()?;
+    if !md.is_file() || metadata_is_link(&md) || md.len() != b"IdleToken-Qwen4-v1".len() as u64
+        || fs::read(marker).ok()? != b"IdleToken-Qwen4-v1" {
+        return None;
+    }
+    Some(cache)
+}
+
+fn cache_bytes(dir: &Path, depth: usize) -> u64 {
+    if depth > 16 { return 0; }
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    let mut total = 0u64;
+    for item in entries.flatten() {
+        let Ok(md) = fs::symlink_metadata(item.path()) else { continue };
+        if metadata_is_link(&md) { continue; }
+        if md.is_dir() {
+            total = total.saturating_add(cache_bytes(&item.path(), depth + 1));
+        } else if md.is_file() {
+            total = total.saturating_add(md.len());
+        }
+    }
+    total
+}
+
 fn collect_weight_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64, bool)>) {
     // Model repositories use one quantization directory. The bound is only a
     // defence against a pathological directory tree; it is not a product
@@ -511,6 +704,9 @@ fn collect_weight_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(St
             continue;
         }
         if md.is_dir() {
+            if path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(".it-cache")) {
+                continue;
+            }
             collect_weight_files(root, &path, depth + 1, out);
             continue;
         }
@@ -525,10 +721,13 @@ fn collect_weight_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(St
             Some(b) => (b.to_string(), true),
             None => (rel, false),
         };
-        if !base.ends_with(".gguf") {
+        if !base.ends_with(".gguf") && !crate::local_package::known_file(&base) {
             continue;
         }
-        out.push((base, md.len(), partial));
+        let extra = if partial { 0 } else {
+            prepared_cache(&path).map_or(0, |cache| cache_bytes(&cache, 0))
+        };
+        out.push((base, md.len().saturating_add(extra), partial));
     }
 }
 
@@ -584,6 +783,24 @@ pub fn weights_list(dest_dir: String) -> Vec<StoredWeights> {
     out
 }
 
+// A portable catalog, including a Unix-built release, must never provision a
+// Windows device or treat part of a conversion cache as an ordinary model.
+pub(crate) fn reserved_component(part: &str) -> bool {
+    if part.ends_with([' ', '.'])
+        || part.contains(['<', '>', '"', '|', '?', '*', '\\', ':'])
+        || part.chars().any(char::is_control) {
+        return true;
+    }
+    let lowercase = part.to_ascii_lowercase();
+    let stem = lowercase.split('.').next().unwrap_or("").trim_end_matches(' ');
+    lowercase.ends_with(".it-cache")
+        || matches!(stem, "aux" | "con" | "conin$" | "conout$" | "nul" | "prn")
+        || stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt"))
+            .is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| {
+                c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}')
+            }))
+}
+
 fn validate_weight_relative(file: &str) -> Result<PathBuf, String> {
     // The scanner emits this portable form on every OS. Keeping one accepted
     // separator makes the traversal rules identical in Windows and Unix tests.
@@ -595,8 +812,8 @@ fn validate_weight_relative(file: &str) -> Result<PathBuf, String> {
     let pieces: Vec<&str> = file.split('/').collect();
     if pieces
         .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(':'))
-        || !pieces.last().is_some_and(|p| p.ends_with(".gguf"))
+        .any(|p| p.is_empty() || reserved_component(p))
+        || (!pieces.last().is_some_and(|p| p.ends_with(".gguf")) && !crate::local_package::known_file(file))
     {
         return Err(format!("refusing to delete {file:?}: not a weights path"));
     }
@@ -637,7 +854,25 @@ pub fn weights_adopt(
     expect_bytes: u64,
     expect_sha256: String,
 ) -> bool {
-    if from == to || expect_bytes == 0 || expect_sha256.is_empty() {
+    adopt_using(dest_dir, from, to, expect_bytes, expect_sha256, DirectoryLock::open)
+}
+
+fn adopt_using(
+    dest_dir: String,
+    from: String,
+    to: String,
+    expect_bytes: u64,
+    expect_sha256: String,
+    reserve: impl FnOnce(&Path) -> Result<DirectoryLock, String>,
+) -> bool {
+    // Legacy vision migration cannot rename a model, sidecar or conversion.
+    if !from.starts_with("mmproj-") || !to.ends_with(&format!("-{from}"))
+        || from.contains('/') || to.contains('/') || !pinned(&expect_sha256, 64)
+        || crate::local_package::known_file(&from) || crate::local_package::known_file(&to)
+        || check_destination(Path::new(&dest_dir), &from).is_err()
+        || check_destination(Path::new(&dest_dir), &to).is_err()
+        || expect_bytes == 0
+    {
         return false;
     }
     let (Ok(rel_from), Ok(rel_to)) = (
@@ -647,6 +882,13 @@ pub fn weights_adopt(
         return false;
     };
     let root = PathBuf::from(&dest_dir);
+    if !root.join(&rel_from).is_file() {
+        return false;
+    }
+    let Ok(lease) = reserve(&root) else { return false };
+    if check_destination(&root, &from).is_err() || check_destination(&root, &to).is_err() {
+        return false;
+    }
     let (src, dst) = (root.join(rel_from), root.join(rel_to));
     // Never overwrite: whatever is already under the new name is this model's
     // tower by construction, and it is the one that has been checked.
@@ -658,23 +900,41 @@ pub fn weights_adopt(
     if fs::metadata(&src).map(|m| m.len()).unwrap_or(0) != expect_bytes {
         return false;
     }
-    if !marker_matches(&src, &expect_sha256) {
+    let Some(file) = cached_fingerprint(&src, &expect_sha256) else {
         return false;
-    }
-    if fs::rename(&src, &dst).is_err() {
+    };
+    if lease.check_root(&root).is_err() || fs::rename(&src, &dst).is_err() {
         return false;
     }
     // The marker travels with the file it certifies; leaving it behind would
     // bless whatever lands under the old name next.
     let _ = fs::remove_file(marker_of(&src));
-    let _ = write_verified_marker(&dst, &expect_sha256);
-    true
+    publish_receipt(&dst, &expect_sha256, &file, true, &AtomicBool::new(false)).is_ok()
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)
+}
+
+pub(crate) fn owned_by_user(md: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no parameters or memory preconditions.
+        md.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        true // Native filesystem ACLs govern mutation.
+    }
+}
+
+#[cfg(test)]
+fn remove_prepared(cache: &Path, receipts: &Path) -> Result<u64, String> {
+    conversions::Removal::prepare(cache, receipts)?.remove()
 }
 
 /// Delete one logical model's weights from the folder. `files` is the exact
@@ -686,12 +946,26 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// loaded model open) comes back as an error the UI can show, rather than a
 /// silent no-op that leaves the row on screen.
 #[tauri::command]
-pub fn weights_delete(dest_dir: String, files: Vec<String>) -> Result<u64, String> {
+pub fn weights_delete(app: AppHandle, dest_dir: String, files: Vec<String>) -> Result<u64, String> {
+    if !matches!(crate::engine::current_state_str(&app), "stopped" | "crashed") {
+        return Err("Stop the local service before removing weights".into());
+    }
+    let _idle = crate::distribution::Installation::idle(&app)?;
+    let directory = DirectoryLock::open(Path::new(&dest_dir))?;
+    let receipts = crate::local_package::plan_cache(&app)?.join("strata");
+    delete_files(dest_dir, files, &receipts, &directory)
+}
+
+fn delete_files(
+    dest_dir: String, files: Vec<String>, receipts: &Path, directory: &DirectoryLock,
+) -> Result<u64, String> {
     if files.is_empty() {
         return Err("refusing to delete an empty weights set".into());
     }
+    directory.protect_files(&files)?;
     let root = fs::canonicalize(&dest_dir)
         .map_err(|e| format!("cannot open model folder {dest_dir}: {e}"))?;
+    directory.check_root(&root)?;
     let mut targets = BTreeSet::new();
     for file in &files {
         let rel = validate_weight_relative(file)?;
@@ -709,12 +983,32 @@ pub fn weights_delete(dest_dir: String, files: Vec<String>) -> Result<u64, Strin
                 }
             }
         }
+        if fs::symlink_metadata(&current).is_ok_and(|m| !owned_by_user(&m)) {
+            return Err("Cannot remove another user’s weights".into());
+        }
         targets.insert(current);
     }
 
+    // Serialize only the check and reservation with downloads. Keep Cancel
+    // responsive while removing a large cache tree.
+    let paths = targets.iter().map(|p| part_of(p)).collect();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let operation = format!("delete:{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let _reservation = register(&operation, paths)?;
+    let _release = Reservation(operation);
     let mut freed = 0u64;
     let mut errs: Vec<String> = Vec::new();
     let mut parents = BTreeSet::new();
+    // Resolve every generation before removing anything. Keep the converter
+    // locks until all source shards have been handled, across app instances.
+    let conversions = targets.iter()
+        .filter_map(|p| prepared_cache(p))
+        .map(|cache| conversions::Removal::prepare(&cache, receipts))
+        .collect::<Result<Vec<_>, _>>()?;
+    directory.check_root(&root)?;
+    for conversion in &conversions {
+        freed = freed.saturating_add(conversion.remove()?);
+    }
     for final_path in targets {
         if let Some(parent) = final_path.parent() {
             parents.insert(parent.to_path_buf());
@@ -732,8 +1026,8 @@ pub fn weights_delete(dest_dir: String, files: Vec<String>) -> Result<u64, Strin
             let Ok(md) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if metadata_is_link(&md) || !md.is_file() {
-                errs.push(format!("{}: refusing a non-regular file", p.display()));
+            if metadata_is_link(&md) || !md.is_file() || !owned_by_user(&md) {
+                errs.push(format!("{}: refusing unsafe or unowned file", p.display()));
                 continue;
             }
             let len = md.len();
@@ -796,416 +1090,121 @@ fn whole_model_progress(
     v
 }
 
-/// Download a set of weights. Progress is pushed to the front end through
-/// `weights-fetch` events:
-/// `{ id, kind: "probe"|"progress"|"done"|"error", ... }`
-///
-/// An empty `endpoints` uses the default order; a non-empty one uses **only what
-/// was given** (mirroring the script's `HF_ENDPOINT`: when the user names an
-/// endpoint, do not go trying others behind their back).
-/// `parts` carries a split GGUF's extra files (2026-08-15), in order, each with
-/// its own pinned hash; empty means a single-file model — the one-part case of
-/// the same loop. The parts are fetched one after another rather than in
-/// parallel: the bottleneck is the link, not the server, and N concurrent
-/// streams would turn one resumable transfer into N racing ones, with N times
-/// the ways to leave half-written files behind. llama.cpp opens part 1 and
-/// finds the rest by name in the same directory, so all that matters is that
-/// every part lands complete and verified.
-#[tauri::command]
-pub async fn weights_fetch(
-    app: AppHandle,
-    id: String,
-    repo: String,
-    file: String,
-    dest_dir: String,
-    expect_bytes: u64,
-    expect_sha256: String,
-    revision: String,
-    endpoints: Vec<String>,
-    parts: Vec<SplitPart>,
-    // Local name for the FIRST file when it must differ from the remote one
-    // (see fetch_inner). Split dependencies may give every part a matching
-    // local prefix, preserving the loader's numbered-shard naming convention.
-    save_as: Option<String>,
-) -> Result<(), String> {
-    // One download per id, enforced here. `register` used to just drop the old
-    // entry and keep going, so a second call left the first task running —
-    // uncancellable (its flag was no longer reachable) and still appending to
-    // the SAME .part. Two writers on one file produced a partial longer than the
-    // source, which the resume path then blessed as a finished download.
-    //
-    // This is what "the button gave no feedback" cost: the user pressed it
-    // again, and again, and each press added a writer.
-    if is_active(&id) {
-        return Err(
-            "a download is already running (if you just cancelled it, it is still stopping — try again in a moment)"
-                .into(),
-        );
-    }
-    // Same file under a different id: still two writers on one .part. Keyed on
-    // the LOCAL name, because that is what `.part` is derived from -- under the
-    // remote name two different models' towers (both `mmproj-F16.gguf`) would
-    // look like one transfer and the second would be refused as a duplicate.
-    let local_first = save_as.clone().unwrap_or_default();
-    let part = part_of(&PathBuf::from(&dest_dir).join(if local_first.is_empty() {
-        file.as_str()
+fn check_pin(repo: &str, revision: &str, remote: &str, local: &str, bytes: u64, hash: &str)
+    -> Result<(), String>
+{
+    let name = if local.is_empty() { remote } else { local };
+    if crate::local_package::asset(name).is_some_and(|a| {
+        a.repo == repo && a.revision == revision && a.bytes == bytes && a.sha256 == hash
+            && a.remote.as_deref().unwrap_or(&a.file) == remote
+    }) {
+        Ok(())
     } else {
-        local_first.as_str()
-    }));
-    if is_active_part(&part) {
-        return Err(
-            "these weights are already being downloaded by another task — wait for it to finish or cancel it first"
-                .into(),
-        );
+        Err("[WEIGHTS_ASSET_INVALID] File does not match the selected catalog".into())
     }
-    let cancel = register(&id, part);
-    let id2 = id.clone();
-    let cancel_probe = cancel.clone();
-    let r = tauri::async_runtime::spawn_blocking(move || {
-        let raw_emit = move |v: serde_json::Value| {
-            let _ = app.emit("weights-fetch", v);
-        };
-        // One transfer per part, but ONE progress story for the whole model:
-        // the row must show "412 GB of 434 GB", not part 7 restarting at zero
-        // eleven times. Each part's `have`/`total` is offset by the bytes the
-        // finished parts already contributed; everything else passes through.
-        let all: Vec<(String, u64, String, String)> = std::iter::once((
-            file.clone(),
-            expect_bytes,
-            expect_sha256.clone(),
-            local_first,
-        ))
-        .chain(parts.iter().map(|p| {
-            (
-                p.file.clone(),
-                p.bytes,
-                p.sha256.clone(),
-                p.save_as.clone().unwrap_or_default(),
-            )
-        }))
-        .collect();
-        // The denominator is the sum of what the manifest declares. A part with
-        // an unknown size contributes its server-reported length once it starts,
-        // so the total can only get more accurate, never wrong-and-stuck.
-        let save_local = save_as.clone().unwrap_or_default();
-        let declared_total: u64 = all.iter().map(|(_, b, _, _)| *b).sum();
-        let done_before = std::sync::Arc::new(Mutex::new(0u64));
-        let mut out: Result<String, String> = Err("no parts to download".into());
-        for (idx, (pfile, pbytes, psha, local)) in all.iter().enumerate() {
-            let base = *done_before.lock().unwrap();
-            let emit = |v: serde_json::Value| {
-                raw_emit(whole_model_progress(
-                    v,
-                    base,
-                    declared_total,
-                    idx as u64 + 1,
-                    all.len() as u64,
-                ));
-            };
-            out = fetch_inner(
-                &id2, &repo, pfile, local, &dest_dir, *pbytes, psha, &revision, &endpoints,
-                &cancel, &emit,
-            );
-            match &out {
-                // Only the FIRST part's path is reported as the result: that is
-                // the file the engine is handed, and llama.cpp finds the rest by
-                // name in the same directory.
-                Ok(_) => {
-                    // Measured under the name it landed on -- part 1 may have
-                    // been renamed, and probing the remote name there would
-                    // silently fall back to the declared size.
-                    let landed_name = if !local.is_empty() {
-                        local.as_str()
-                    } else {
-                        pfile.as_str()
-                    };
-                    let landed = fs::metadata(PathBuf::from(&dest_dir).join(landed_name))
-                        .map(|m| m.len())
-                        .unwrap_or(*pbytes);
-                    *done_before.lock().unwrap() = base + landed;
-                }
-                // A failed part stops the whole model: the parts already on disk
-                // are kept, so pressing Download again resumes at this one.
-                Err(_) => break,
+}
+
+// Check nested components as well as the three paths the downloader writes.
+fn check_destination(root: &Path, name: &str) -> Result<(), String> {
+    let mut path = root.to_path_buf();
+    for component in validate_weight_relative(name)?.components() {
+        path.push(component);
+        if fs::symlink_metadata(&path).is_ok_and(|m| metadata_is_link(&m)) {
+            return Err("[WEIGHTS_ASSET_INVALID] Linked model path".into());
+        }
+    }
+    for leaf in [path.clone(), marker_of(&path), part_of(&path)] {
+        if let Ok(m) = fs::symlink_metadata(leaf) {
+            if metadata_is_link(&m) || !m.is_file() || !owned_by_user(&m) {
+                return Err("[WEIGHTS_ASSET_INVALID] Invalid asset destination".into());
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&m) != 1 {
+                return Err("[WEIGHTS_ASSET_INVALID] Hard-linked asset destination".into());
             }
         }
-        // Report the path the file actually landed on, not the remote name —
-        // this string is what the caller hands the engine.
-        let out = out.map(|_| {
-            PathBuf::from(&dest_dir)
-                .join(if save_local.is_empty() {
-                    file.as_str()
-                } else {
-                    save_local.as_str()
-                })
-                .to_string_lossy()
-                .into_owned()
-        });
-        let emit = raw_emit;
-        match &out {
-            Ok(path) => emit(serde_json::json!({
-                "id": id2, "kind": "done", "path": path
-            })),
-            // A user pressing Cancel is not a failure. It used to arrive as
-            // `kind: "error"`, so the UI announced "download failed" seconds
-            // after the user asked for the stop they got — blaming the product
-            // for doing what it was told. The flag is the authority on which
-            // one this was; the message text is not (it is also produced by a
-            // read that was interrupted for other reasons).
-            Err(e) if cancel_probe.load(Ordering::SeqCst) => emit(serde_json::json!({
-                "id": id2, "kind": "cancelled", "message": e
-            })),
-            Err(e) => emit(serde_json::json!({
-                "id": id2, "kind": "error", "message": e
-            })),
-        }
-        out.map(|_| ())
-    })
-    .await;
-    unregister(&id);
-    match r {
-        Ok(inner) => inner,
-        Err(e) => Err(format!("download task exited abnormally: {e}")),
     }
+    Ok(())
 }
 
-/// One extra file of a split GGUF (`*-00002-of-00006.gguf` and friends).
-#[derive(Clone, serde::Deserialize)]
-pub struct SplitPart {
-    pub file: String,
-    /// Tensor bytes this part is expected to carry; 0 = unknown, the server's
-    /// length then decides (same rule as `expect_bytes`).
-    #[serde(default)]
-    pub bytes: u64,
-    /// SHA-256 for this part. "" = unpinned; the gate then has nothing to check.
-    #[serde(default)]
-    pub sha256: String,
-    /// Model-specific local prefix for a split dependency (same for all parts).
-    #[serde(default, rename = "saveAs")]
-    pub save_as: Option<String>,
-}
-
-/// The result of probing one endpoint.
-struct Probe {
-    endpoint: String,
-    total: u64,
-}
-
-fn client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        // Short connect timeout, no overall limit: 80 GiB over gigabit takes tens
-        // of minutes, and an overall timeout would be a death sentence for large
-        // models. Hangs are handled by the cancel button and the zero-byte stall
-        // detection below.
-        .connect_timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("failed to initialize the HTTP client: {e}"))
-}
-
-/// One endpoint's failure to serve the file.
-enum ProbeFail {
-    /// Trying other endpoints cannot help: the repo/file name itself is wrong.
-    Fatal(String),
-    /// This endpoint is out; another may still work.
-    Soft(String),
-}
-
-/// Ask one endpoint whether it can serve the file, and for the total length.
-///
-/// It uses `Range: bytes=0-0` rather than HEAD: `resolve/main` is a redirect to a
-/// CDN, and some CDNs answer HEAD with 405. Asking for the first byte works on
-/// both, and the total length can be read from `Content-Range`. (This matches
-/// model_fetch.sh, whose comments give the same reason.)
-fn probe_one(
-    c: &reqwest::blocking::Client,
-    ep: &str,
-    repo: &str,
-    file: &str,
-    revision: &str,
-) -> Result<u64, ProbeFail> {
-    let url = format!(
-        "{}/{}/resolve/{}/{}",
-        ep.trim_end_matches('/'),
-        repo,
-        revision,
-        file
-    );
-    let resp = match c.get(&url).header("Range", "bytes=0-0").send() {
-        Ok(r) => r,
-        Err(_) => {
-            return Err(ProbeFail::Soft(format!(
-                "{ep}: unreachable (blocked or offline)"
-            )))
-        }
-    };
-    let code = resp.status().as_u16();
-    match code {
-        200 | 206 => {
-            // A 206 carries Content-Range: bytes 0-0/<total>; a 200 means the
-            // server ignored the Range, and then Content-Length is the full
-            // length.
-            let total = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.rsplit('/').next().map(|x| x.to_string()))
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .or_else(|| resp.content_length())
-                .unwrap_or(0);
-            Ok(total)
-        }
-        // A 404 is a configuration error and trying another endpoint will not
-        // help -- the repo or file name in the manifest is wrong.
-        404 => Err(ProbeFail::Fatal(format!(
-            "{ep} does not have this file ({repo}/{file}). The repo or file name in the model manifest is wrong; another mirror will not help."
-        ))),
-        401 | 403 => Err(ProbeFail::Soft(format!("{ep}: requires sign-in (gated repository)"))),
-        _ => Err(ProbeFail::Soft(format!("{ep}: HTTP {code}"))),
+/// Only append a byte range that starts exactly at our saved offset. A
+/// partial response's Content-Length describes the slice, never the file.
+pub(crate) fn response_range(
+    headers: &reqwest::header::HeaderMap, content_length: Option<u64>,
+) -> Option<(u64, u64, u64)> {
+    if headers.get_all(reqwest::header::CONTENT_RANGE).iter().count() != 1 {
+        return None;
     }
+    let header = headers.get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    let (unit, range) = header.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") { return None; }
+    let (bounds, total) = range.split_once('/')?;
+    let (start, end) = bounds.split_once('-')?;
+    if [start, end, total].iter().any(|s| !s.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let (start, end, total) = (start.parse::<u64>().ok()?, end.parse::<u64>().ok()?,
+                               total.parse::<u64>().ok()?);
+    if start > end || end >= total ||
+        content_length.is_some_and(|len| len != end - start + 1) {
+        return None;
+    }
+    Some((start, end, total))
 }
 
-/// How long an earlier-listed endpoint may stay silent once a later one has
-/// already answered. Long enough for an origin that is merely slow to respond;
-/// short enough that an origin whose packets are silently dropped (that burns
-/// the full 20 s connect timeout) does not hold a working mirror hostage.
-const PROBE_GRACE: Duration = Duration::from_secs(3);
-
-/// Probe every endpoint at once and return the earliest-listed one that can
-/// serve the file.
-///
-/// Concurrently, not in order: probing in order meant everyone behind a network
-/// that silently drops the first endpoint sat through its whole connect timeout
-/// before the next was even tried — on every single download. List order still
-/// decides preference (an earlier endpoint that answers wins over a later one),
-/// but only within PROBE_GRACE of the first success.
-///
-/// Which endpoint won is not surfaced in the UI — where the bytes come from is
-/// an implementation detail, not something the user is asked to think about.
-/// The progress events keep it for diagnostics only.
-fn probe(
-    c: &reqwest::blocking::Client,
-    endpoints: &[String],
-    repo: &str,
-    file: &str,
-    revision: &str,
-    emit: &dyn Fn(serde_json::Value),
-    id: &str,
+/// The filesystem transaction runs on a blocking worker, but a blocking
+/// network read cannot observe Cancel while a server is silent. Poll the same
+/// pinned future in short slices. Dropping it stops the actual transfer, with
+/// no detached reader that could keep writing after a retry. The stall limit
+/// is per operation so a healthy multi-hour transfer has no wall-clock limit.
+pub(crate) fn transfer_io<T>(
     cancel: &AtomicBool,
-) -> Result<Probe, String> {
-    emit(serde_json::json!({ "id": id, "kind": "probe", "phase": "probing" }));
-    let (tx, rx) = std::sync::mpsc::channel();
-    for (i, ep) in endpoints.iter().enumerate() {
-        let tx = tx.clone();
-        let c = c.clone();
-        let (ep, repo, file, revision) = (
-            ep.clone(),
-            repo.to_string(),
-            file.to_string(),
-            revision.to_string(),
-        );
-        std::thread::spawn(move || {
-            // The receiver may be gone already (probe returned early); the
-            // straggler's verdict is then simply dropped.
-            let _ = tx.send((i, probe_one(&c, &ep, &repo, &file, &revision)));
-        });
-    }
-    drop(tx);
+    operation: impl std::future::Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, String> {
+    transfer_io_with_timeout(cancel, operation, Duration::from_secs(120))
+}
 
-    // The earliest-listed success whose predecessors have all failed. With
-    // `forced`, predecessors still pending count as failed — used once their
-    // grace has run out.
-    let pick = |outcome: &[Option<Result<u64, String>>], forced: bool| -> Option<(usize, u64)> {
-        for (i, o) in outcome.iter().enumerate() {
-            match o {
-                Some(Ok(total)) => return Some((i, *total)),
-                Some(Err(_)) => continue,
-                None if forced => continue,
-                None => return None,
-            }
-        }
-        None
-    };
-
-    let mut outcome: Vec<Option<Result<u64, String>>> = vec![None; endpoints.len()];
-    let mut first_success: Option<Instant> = None;
-    loop {
-        // Waits are sliced so a cancel is noticed within ~300 ms even while
-        // every endpoint is still sitting in its connect timeout. The cancel
-        // flag used to go unchecked until the transfer loop, so cancelling (or
-        // switching models, which cancels) during a slow probe held the one
-        // download slot hostage for the whole connect timeout.
-        const SLICE: Duration = Duration::from_millis(300);
-        let msg = loop {
+fn transfer_io_with_timeout<T>(
+    cancel: &AtomicBool,
+    operation: impl std::future::Future<Output = Result<T, reqwest::Error>>,
+    timeout: Duration,
+) -> Result<T, String> {
+    tauri::async_runtime::block_on(async {
+        let mut pending = std::pin::pin!(operation);
+        let started = Instant::now();
+        loop {
             if cancel.load(Ordering::SeqCst) {
-                return Err(
-                    "cancelled (what has been downloaded is kept; the next attempt resumes)".into(),
-                );
+                return Err("cancelled (partial file preserved)".into());
             }
-            let wait = match first_success {
-                // Nothing usable yet: keep waiting for the next verdict,
-                // however long its connect timeout takes.
-                None => SLICE,
-                // Something usable is in hand: the better-preferred stragglers
-                // get what is left of the grace, then we stop waiting for them.
-                Some(t0) => SLICE.min(PROBE_GRACE.saturating_sub(t0.elapsed())),
-            };
-            match rx.recv_timeout(wait) {
-                Ok(m) => break Some(m),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(t0) = first_success {
-                        if t0.elapsed() >= PROBE_GRACE {
-                            break None;
-                        }
-                    }
-                    // No success yet (or grace remains): keep slicing.
+            match tokio::time::timeout(Duration::from_millis(150), pending.as_mut()).await {
+                Ok(result) => return result.map_err(|e| format!(
+                    "Download interrupted: {}. Partial file preserved.", e.without_url()
+                )),
+                Err(_) if started.elapsed() >= timeout => {
+                    return Err("Download timed out. Partial file preserved. Retry to resume.".into());
                 }
-            }
-        };
-        match msg {
-            Some((i, Ok(total))) => {
-                outcome[i] = Some(Ok(total));
-                first_success.get_or_insert_with(Instant::now);
-            }
-            Some((_, Err(ProbeFail::Fatal(msg)))) => return Err(msg),
-            Some((i, Err(ProbeFail::Soft(msg)))) => outcome[i] = Some(Err(msg)),
-            // Grace expired on the stragglers, or every thread has reported.
-            None => {
-                if let Some((i, total)) = pick(&outcome, true) {
-                    return Ok(Probe {
-                        endpoint: endpoints[i].clone(),
-                        total,
-                    });
-                }
-                break;
+                Err(_) => continue,
             }
         }
-        if let Some((i, total)) = pick(&outcome, false) {
-            return Ok(Probe {
-                endpoint: endpoints[i].clone(),
-                total,
-            });
-        }
-        if outcome.iter().all(|o| o.is_some()) {
-            break;
-        }
-    }
-    // Every endpoint failed.
-    // "[CODE] detail" (client-error convention, ERROR_KEYS in i18n.ts): the UI
-    // renders a localized, actionable sentence — check the network / retry /
-    // put a hand-downloaded GGUF in the model folder — with this endpoint list
-    // as the detail. (The old text pointed at a "mirror" setting that does not
-    // exist.)
-    let tried: Vec<String> = outcome
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.err())
-        .collect();
-    Err(format!("[WEIGHTS_NO_SOURCE] tried: {}", tried.join("; ")))
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn fetch_inner(
+    id: &str, repo: &str, file: &str, save_as: &str, dest_dir: &str,
+    expect_bytes: u64, expect_sha256: &str, revision: &str, origins: &[String],
+    cancel: &AtomicBool, emit: &dyn Fn(serde_json::Value),
+) -> Result<String, String> {
+    let name = if save_as.is_empty() { file } else { save_as };
+    let mut offset = fs::metadata(part_of(&Path::new(dest_dir).join(name)))
+        .ok().map(|md| md.len()).filter(|n| *n <= expect_bytes).unwrap_or(0);
+    fetch_shard(id, repo, file, save_as, dest_dir, expect_bytes, expect_sha256, revision,
+        origins, &mut offset, cancel, emit, &mut || Ok(()))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch_inner(
+fn fetch_shard(
     id: &str,
     repo: &str,
     file: &str,
@@ -1225,25 +1224,25 @@ fn fetch_inner(
     expect_bytes: u64,
     expect_sha256: &str,
     revision: &str,
-    endpoints: &[String],
+    origins: &[String],
+    offset: &mut u64,
     cancel: &AtomicBool,
     emit: &dyn Fn(serde_json::Value),
+    before_write: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<String, String> {
-    // Empty = the manifest pins no revision (curation gap): fall back to the
-    // moving branch rather than refusing to download. The hash gate is the
-    // authority on content either way; the revision only removes the window
-    // where a force-push serves different bytes under the same name.
-    let revision = if revision.is_empty() {
-        "main"
-    } else {
-        revision
-    };
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled (partial file preserved)".into());
+    }
     let dir = PathBuf::from(dest_dir);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("cannot create the download directory {dest_dir}: {e}"))?;
     // The REMOTE name (`file`) still addresses the repo; only the local path
     // changes. Keeping the two separate is the whole point of `save_as`.
     let local_name = if save_as.is_empty() { file } else { save_as };
+    let curated = crate::local_package::asset(local_name).is_some();
+    if curated {
+        check_destination(&dir, local_name)?;
+    }
     let final_path = dir.join(local_name);
     let part_path = part_of(&final_path);
 
@@ -1251,13 +1250,15 @@ fn fetch_inner(
     // finished on a previous run -- but only once it passes the hash gate
     // (script downloads never went through the promotion gate below).
     if let Ok(m) = fs::metadata(&final_path) {
+        if curated && m.len() != expect_bytes {
+            return Err("[WEIGHTS_FILE_CONFLICT] A different model already occupies this name".into());
+        }
         if m.len() > 0 && (expect_bytes == 0 || m.len() >= expect_bytes) {
             ensure_final_verified(&final_path, expect_sha256, id, cancel, emit)?;
             // A verified final file supersedes an abandoned resume fragment.
             // Keeping it would make weights_state report incomplete forever.
             if part_path.exists() {
-                fs::remove_file(&part_path)
-                    .map_err(|e| format!("cannot remove obsolete partial weights: {e}"))?;
+                profile::quarantine(&part_path)?;
             }
             return Ok(final_path.to_string_lossy().into_owned());
         }
@@ -1271,110 +1272,79 @@ fn fetch_inner(
     // On a mismatch the file is left exactly where it is. It belongs to some
     // other model, whose own download will adopt it in turn; deleting it here
     // would make "fetch A" quietly destroy B's tower.
-    if !save_as.is_empty() && !expect_sha256.is_empty() {
+    if !curated && !save_as.is_empty() && !expect_sha256.is_empty() {
         let legacy = dir.join(file);
         // Exact size, not `>=`: the two 27B towers are 448 bytes apart, so a
         // loose comparison would send a 900 MB file through the hash for
         // nothing on every switch.
         let legacy_len = fs::metadata(&legacy).map(|m| m.len()).unwrap_or(0);
         if legacy != final_path && expect_bytes > 0 && legacy_len == expect_bytes {
-            let adopt = if marker_matches(&legacy, expect_sha256) {
-                // Its own marker already answers the question; no second pass
-                // over 900 MB.
-                true
+            let adopt = if let Some(file) = cached_fingerprint(&legacy, expect_sha256) {
+                Some(file)
             } else {
-                match stable_file_sha256(&legacy, id, cancel, emit) {
-                    Ok(got) => got.eq_ignore_ascii_case(expect_sha256),
+                match verify_weight_bytes(&legacy, id, cancel, emit) {
+                    Ok((got, file)) => got.eq_ignore_ascii_case(expect_sha256).then_some(file),
                     // A cancel during the hash is still a cancel: falling
                     // through here would start the very transfer the user just
                     // stopped. Any other read failure just means "cannot
                     // adopt", and the normal download takes over.
                     Err(e) if cancel.load(Ordering::SeqCst) => return Err(e),
-                    Err(_) => false,
+                    Err(_) => None,
                 }
             };
-            if adopt && fs::rename(&legacy, &final_path).is_ok() {
+            if let Some(file) = adopt.filter(|_| fs::rename(&legacy, &final_path).is_ok()) {
                 let _ = fs::remove_file(marker_of(&legacy));
-                let _ = write_verified_marker(&final_path, expect_sha256);
+                publish_receipt(&final_path, expect_sha256, &file, true, cancel)?;
                 return Ok(final_path.to_string_lossy().into_owned());
             }
         }
     }
 
-    let eps: Vec<String> = if endpoints.is_empty() {
-        DEFAULT_ENDPOINTS.iter().map(|s| s.to_string()).collect()
-    } else {
-        endpoints.to_vec()
-    };
-
-    let c = client()?;
-    let p = probe(&c, &eps, repo, file, revision, emit, id, cancel)?;
-    let total = if p.total > 0 { p.total } else { expect_bytes };
-
-    let mut have = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    // LONGER than the source cannot be a prefix of the source: the bytes on disk
-    // are not a partial download, they are garbage. This used to fall into the
-    // branch below and get **renamed and declared complete** — the client would
-    // certify a corrupt file as the model's weights, and the failure surfaced
-    // much later as an unexplained load error.
-    //
-    // Seen for real on 2026-08-10: two concurrent downloads appended to the same
-    // .part (see weights_fetch) and left it 517 MB over size. The concurrency is
-    // fixed there; this is the second lock on the door, because anything that
-    // ends with an over-long .part has the same right answer — throw it away.
-    if total > 0 && have > total {
-        let _ = fs::remove_file(&part_path);
-        emit(serde_json::json!({
-            "id": id, "kind": "progress", "phase": "downloading",
-            // "[CODE] detail" — localized by the UI (ERROR_KEYS in i18n.ts).
-            "note": "[WEIGHTS_PART_OVERRUN] the partial file was longer than the source and could not be a resume point; starting over",
-            "have": 0u64, "total": total
-        }));
-        have = 0;
+    // A cancelled verification can leave a complete .part. The catalog
+    // provides the exact size, so this case must work without any network.
+    let total = expect_bytes;
+    let saved = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    let have = if saved > total { 0 } else { saved };
+    // The offset is owned by this attempt. A missing, extended or truncated
+    // partial must not silently authorize a larger transfer on any retry.
+    if have != *offset {
+        return Err("WEIGHTS_CHANGED".into());
     }
-    if total > 0 && have == total {
-        // Exactly the right length: finished last time but never renamed.
-        // Length is necessary, not sufficient — the hash gate still applies.
+    if total > 0 && saved == total {
         promote_verified(&part_path, &final_path, expect_sha256, id, cancel, emit)?;
         return Ok(final_path.to_string_lossy().into_owned());
     }
-
     emit(serde_json::json!({
-        "id": id, "kind": "progress", "phase": "downloading", "endpoint": p.endpoint,
-        "have": have, "total": total
+        "id": id, "kind": "probe", "phase": "probing", "have": have, "total": total
     }));
-
-    let url = format!(
-        "{}/{}/resolve/{}/{}",
-        p.endpoint.trim_end_matches('/'),
-        repo,
-        revision,
-        file
-    );
-    let mut req = c.get(&url);
-    if have > 0 {
-        req = req.header("Range", format!("bytes={have}-"));
+    if curated {
+        crate::distribution::ensure_fetch()?;
     }
-    let mut resp = req
-        .send()
-        .map_err(|e| format!("download request failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("download refused: HTTP {}", resp.status().as_u16()));
+    let sources::Transfer { endpoint, response: mut resp } =
+        sources::open(repo, file, revision, total, have, origins, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("cancelled (partial file preserved)".into());
     }
-    // A 200 in response to a Range request means the server does not support
-    // resumption and is sending the whole file. We must then write from the
-    // start, or the full contents would be appended after the existing partial
-    // one, producing a file whose length looks sufficient but whose contents are
-    // wrong -- far worse than a failed download.
-    if have > 0 && resp.status().as_u16() == 200 {
+    // Do not truncate even an oversized fragment until the replacement
+    // source has returned valid headers and the local file is unchanged.
+    if curated {
+        crate::distribution::ensure_fetch()?;
+        check_destination(&dir, local_name)?;
+    }
+    if fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0) != saved {
+        return Err("[WEIGHTS_FILE_CONFLICT] Partial file changed during download".into());
+    }
+    if saved > total {
         emit(serde_json::json!({
             "id": id, "kind": "progress", "phase": "downloading",
-            // "[CODE] detail" — localized by the UI (ERROR_KEYS in i18n.ts).
-            "note": "[WEIGHTS_NO_RESUME] the server does not support resumption; restarting from the beginning",
+            "note": "[WEIGHTS_PART_OVERRUN] invalid partial length, starting over",
             "have": 0u64, "total": total
         }));
-        have = 0;
     }
+    emit(serde_json::json!({
+        "id": id, "kind": "progress", "phase": "downloading", "endpoint": endpoint,
+        "have": have, "total": total
+    }));
 
     // Split-GGUF variants live in a SUBDIRECTORY of the model folder (the
     // manifest's file is e.g. "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf"),
@@ -1390,43 +1360,49 @@ fn fetch_inner(
             )
         })?;
     }
-    let mut f = if have > 0 {
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&part_path)
-            .map_err(|e| format!("cannot open the partial file {}: {e}", part_path.display()))?
-    } else {
-        fs::File::create(&part_path).map_err(|e| {
-            format!(
-                "cannot create the download file {}: {e}",
-                part_path.display()
-            )
-        })?
-    };
+    if curated {
+        check_destination(&dir, local_name)?;
+    }
+    // Volume and directory identity can change while the request is waiting
+    // for headers. Recheck before opening, appending or moving a saved prefix.
+    before_write()?;
+    if have == 0 && part_path.exists() {
+        profile::quarantine(&part_path)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    if have > 0 { options.append(true); } else { options.write(true).create_new(true); }
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let mut f = options.open(&part_path).map_err(|e| format!("cannot open partial file: {e}"))?;
+    let md = f.metadata().map_err(|e| e.to_string())?;
+    if !md.is_file() || metadata_is_link(&md) || !owned_by_user(&md) || md.len() != have {
+        return Err("[WEIGHTS_FILE_CONFLICT] Invalid partial file".into());
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&md) != 1 {
+        return Err("[WEIGHTS_ASSET_INVALID] Hard-linked partial file".into());
+    }
 
-    let mut buf = vec![0u8; 1 << 20]; // 1 MiB
     let mut done = have;
     let mut last_emit = Instant::now();
-    let mut last_progress = Instant::now();
-    let mut last_done = done;
-    loop {
+    while let Some(chunk) = transfer_io(cancel, resp.chunk()).map_err(|error| {
+        if cancel.load(Ordering::SeqCst) { error }
+        else { format!("[WEIGHTS_DOWNLOAD_INTERRUPTED] {error}") }
+    })? {
         if cancel.load(Ordering::SeqCst) {
             let _ = f.flush();
             return Err(
                 "cancelled (what has been downloaded is kept; the next attempt resumes)".into(),
             );
         }
-        let n = resp.read(&mut buf).map_err(|e| {
-            format!(
-                "read interrupted: {e}. What has been downloaded is kept; trying again resumes."
-            )
-        })?;
-        if n == 0 {
-            break;
+        let n = chunk.len();
+        if done.saturating_add(n as u64) > total {
+            return Err("[WEIGHTS_BAD_RANGE] Response exceeds file length. Partial file preserved.".into());
         }
-        f.write_all(&buf[..n])
+        f.write_all(&chunk)
             .map_err(|e| format!("write to disk failed: {e} (disk full?)"))?;
         done += n as u64;
+        *offset = done;
 
         // Progress is emitted at most every 400 ms: one event per MiB would push
         // eighty thousand events to the front end over an 80 GiB download, and the
@@ -1435,30 +1411,21 @@ fn fetch_inner(
             emit(serde_json::json!({
                 "id": id, "kind": "progress", "phase": "downloading",
                 "have": done, "total": total,
-                "endpoint": p.endpoint
+                "endpoint": endpoint
             }));
             last_emit = Instant::now();
         }
-        // Zero-byte stall detection: the connection is still open but not one byte
-        // arrives; past 120 s we treat it as dead. Without this, the symptom is a
-        // progress bar frozen at 37% that never reports an error.
-        if done != last_done {
-            last_done = done;
-            last_progress = Instant::now();
-        } else if last_progress.elapsed() >= Duration::from_secs(120) {
-            return Err("the connection stalled: no data received for two minutes. What has been downloaded is kept; trying again resumes.".into());
-        }
     }
-    f.flush()
+    f.sync_all()
         .map_err(|e| format!("write to disk failed: {e}"))?;
     drop(f);
 
     // Validation: rename only when the size checks out. Renaming a short file
     // means the next startup loads a partial file as complete weights.
     let got = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    if total > 0 && got < total {
+    if got != total || done != total {
         return Err(format!(
-            "file is short: got {got} bytes, the server says it should be {total}. Trying again resumes from where it stopped."
+            "[WEIGHTS_DOWNLOAD_INTERRUPTED] Received {got} of {total} bytes. Retry to resume."
         ));
     }
     promote_verified(&part_path, &final_path, expect_sha256, id, cancel, emit)?;
@@ -1469,8 +1436,7 @@ fn fetch_inner(
 /// downloading anything. This is the serve-path gate for files that predate
 /// the promotion gate or came from `model_fetch.sh`. Progress arrives on the
 /// same `weights-fetch` channel (kind "progress", note `[WEIGHTS_VERIFYING]`).
-/// A mismatch deletes the file and rejects — same contract as the download
-/// path: red, no automatic retry, recovery is a fresh download.
+/// A mismatch stops the operation. Existing user files are preserved.
 #[tauri::command]
 pub async fn weights_verify(
     app: AppHandle,
@@ -1479,23 +1445,29 @@ pub async fn weights_verify(
     file: String,
     expect_sha256: String,
 ) -> Result<(), String> {
+    check_destination(Path::new(&dest_dir), &file)?;
+    if !crate::local_package::asset(&file).is_some_and(|a| a.sha256 == expect_sha256) {
+        return Err("[WEIGHTS_ASSET_INVALID] Invalid weight or missing digest".into());
+    }
     let final_path = PathBuf::from(&dest_dir).join(&file);
-    // Same collision rules as a download: one task per id, one task per file
-    // (a verify racing a download of the same file would hash a moving target).
-    if is_active(&id) {
-        return Err("a task with this id is already running".into());
-    }
-    let part = part_of(&final_path);
-    if is_active_part(&part) {
-        return Err("this file is being downloaded — wait for the download to finish".into());
-    }
-    let cancel = register(&id, part);
-    let id2 = id.clone();
+    let cancel = register(&id, BTreeSet::from([part_of(&final_path)]))?;
+    let reservation = Reservation(id.clone());
+    let id2 = id;
     let r = tauri::async_runtime::spawn_blocking(move || {
+        // Closing the webview must not free a file still in use by the
+        // blocking worker, or leave a stale in-process cancellation entry.
+        let _reservation = reservation;
         let emit = |v: serde_json::Value| {
             let _ = app.emit("weights-fetch", v);
         };
-        let out = ensure_final_verified(&final_path, &expect_sha256, &id2, &cancel, &emit);
+        let out = (|| {
+            let root = Path::new(&dest_dir);
+            let directory = DirectoryLock::open(root)?;
+            directory.protect_files(std::slice::from_ref(&file))?;
+            check_destination(root, &file)?;
+            directory.check_root(root)?;
+            ensure_final_verified(&final_path, &expect_sha256, &id2, &cancel, &emit)
+        })();
         match &out {
             Ok(()) => emit(serde_json::json!({
                 "id": id2, "kind": "done",
@@ -1511,11 +1483,18 @@ pub async fn weights_verify(
         out
     })
     .await;
-    unregister(&id);
     match r {
         Ok(inner) => inner,
         Err(e) => Err(format!("verification task exited abnormally: {e}")),
     }
+}
+
+#[cfg(test)]
+fn delete_fixture(dest_dir: String, files: Vec<String>) -> Result<u64, String> {
+    let home = tempfile::tempdir().unwrap();
+    let directory = DirectoryLock::open_in(Path::new(&dest_dir), home.path())?;
+    let receipts = Path::new(&dest_dir).join("receipts");
+    delete_files(dest_dir, files, &receipts, &directory)
 }
 
 /// Regression tests for split-model progress. A hash pass rereads bytes that
@@ -1592,11 +1571,69 @@ mod delete_tests {
     }
 
     #[test]
+    fn deleting_one_split_package_leaves_shared_draft_and_unrelated_files() {
+        let d = tmpdir();
+        let first = "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf";
+        let second = first.replace("00001-of", "00002-of");
+        let draft = "Flash-Next-DFlash2-model.safetensors";
+        write(&d, first, 5);
+        write(&d, &second, 5);
+        write(&d, draft, 3);
+        let cache = d.join(format!("{first}.it-cache"));
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join(".idletoken-prepared"), b"IdleToken-Qwen4-v1").unwrap();
+        write(&cache, "unrelated", 2);
+        let dir = d.to_string_lossy().into_owned();
+        let row = weights_list(dir.clone()).into_iter().find(|r| r.file == first).unwrap();
+        assert_eq!(row.files.len(), 2);
+        assert_eq!(delete_fixture(dir, row.files).unwrap(), 10);
+        assert!(d.join(draft).exists() && cache.join("unrelated").exists());
+    }
+
+    #[test]
+    fn deletion_respects_reserved_shards_and_cache_boundaries() {
+        let d = tmpdir();
+        let name = "model-00002-of-00002.gguf";
+        write(&d, name, 3);
+        let id = "delete-active-shard";
+        register(id, BTreeSet::from([part_of(&d.join(name))])).unwrap();
+        let result = delete_fixture(d.to_string_lossy().into(), vec![name.into()]);
+        unregister(id);
+        assert!(result.is_err());
+        assert!(d.join(name).exists());
+        assert!(validate_weight_relative("model.it-cache/v2-123/trunk.gguf").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_conversion_requires_the_private_receipt_and_idle_lock() {
+        let d = tmpdir();
+        let cache = d.join("model.it-cache");
+        let receipts = d.join("receipts");
+        let generation = "v2-0123456789abcdef01234567";
+        fs::create_dir_all(cache.join(generation)).unwrap();
+        fs::create_dir(&receipts).unwrap();
+        write(&cache, "unrelated", 5);
+        write(&cache.join(generation), "dense.bin", 7);
+        assert_eq!(remove_prepared(&cache, &receipts).unwrap(), 0);
+        let state = receipts.join(format!("{:x}", Sha256::digest(cache.to_str().unwrap().as_bytes())));
+        fs::write(&state, serde_json::json!({"generation":generation}).to_string()).unwrap();
+        let lock = fs::File::create(state.with_extension("lock")).unwrap();
+        // Simulate a converter owning this receipt during a removal request.
+        let lock = super::lock::FileLock::acquire(lock).unwrap();
+        assert!(remove_prepared(&cache, &receipts).is_err());
+        drop(lock);
+        assert_eq!(remove_prepared(&cache, &receipts).unwrap(), 7);
+        assert!(!state.exists() && !cache.join(generation).exists());
+        assert!(cache.join("unrelated").exists());
+    }
+
+    #[test]
     fn deletes_the_file_and_its_leftover_part() {
         let d = tmpdir();
         write(&d, "m.gguf", 10);
         write(&d, "m.gguf.part", 5);
-        let freed = weights_delete(d.to_string_lossy().into(), vec!["m.gguf".into()]).unwrap();
+        let freed = delete_fixture(d.to_string_lossy().into(), vec!["m.gguf".into()]).unwrap();
         assert_eq!(freed, 15, "both files count towards the space freed");
         assert!(!d.join("m.gguf").exists());
         assert!(
@@ -1609,7 +1646,7 @@ mod delete_tests {
     fn deleting_a_partial_only_download_works() {
         let d = tmpdir();
         write(&d, "m.gguf.part", 7);
-        let freed = weights_delete(d.to_string_lossy().into(), vec!["m.gguf".into()]).unwrap();
+        let freed = delete_fixture(d.to_string_lossy().into(), vec!["m.gguf".into()]).unwrap();
         assert_eq!(freed, 7);
         assert!(!d.join("m.gguf.part").exists());
     }
@@ -1627,7 +1664,7 @@ mod delete_tests {
             "./precious.gguf",
             "C:/precious.gguf",
         ] {
-            let r = weights_delete(inside.to_string_lossy().into(), vec![name.into()]);
+            let r = delete_fixture(inside.to_string_lossy().into(), vec![name.into()]);
             assert!(r.is_err(), "{name:?} must be refused");
         }
         assert!(
@@ -1640,9 +1677,9 @@ mod delete_tests {
     fn refuses_anything_that_is_not_weights() {
         let d = tmpdir();
         write(&d, "notes.txt", 3);
-        assert!(weights_delete(d.to_string_lossy().into(), vec!["notes.txt".into()]).is_err());
-        assert!(weights_delete(d.to_string_lossy().into(), vec!["".into()]).is_err());
-        assert!(weights_delete(d.to_string_lossy().into(), Vec::new()).is_err());
+        assert!(delete_fixture(d.to_string_lossy().into(), vec!["notes.txt".into()]).is_err());
+        assert!(delete_fixture(d.to_string_lossy().into(), vec!["".into()]).is_err());
+        assert!(delete_fixture(d.to_string_lossy().into(), Vec::new()).is_err());
         assert!(d.join("notes.txt").exists());
     }
 
@@ -1651,7 +1688,7 @@ mod delete_tests {
         // The row may already be gone (deleted in another window, or by hand).
         let d = tmpdir();
         assert_eq!(
-            weights_delete(d.to_string_lossy().into(), vec!["nope.gguf".into()]).unwrap(),
+            delete_fixture(d.to_string_lossy().into(), vec!["nope.gguf".into()]).unwrap(),
             0
         );
     }
@@ -1733,7 +1770,7 @@ mod delete_tests {
         write(&q, "model-00001-of-00003.gguf.idx", 4);
         write(&q, "model-00001-of-00003.gguf.idx.gen", 3);
         let row = weights_list(d.to_string_lossy().into()).pop().unwrap();
-        let freed = weights_delete(d.to_string_lossy().into(), row.files).unwrap();
+        let freed = delete_fixture(d.to_string_lossy().into(), row.files).unwrap();
         assert_eq!(
             freed, 19,
             "weights plus verification/index sidecars are removed"
@@ -1754,7 +1791,7 @@ mod delete_tests {
         let inside = tmpdir();
         symlink(&outside, inside.join("escape")).unwrap();
         assert!(weights_list(inside.to_string_lossy().into()).is_empty());
-        assert!(weights_delete(
+        assert!(delete_fixture(
             inside.to_string_lossy().into(),
             vec!["escape/precious.gguf".into()]
         )
@@ -1782,13 +1819,13 @@ mod delete_tests {
         assert_eq!(listed[0].file, "中文模型.gguf");
         assert_eq!(listed[0].bytes, 13);
 
-        let state = weights_state(dir.clone(), "中文模型.gguf".into(), 13, String::new());
+        let state = inspect_file(dir.clone(), "中文模型.gguf".into(), 13, String::new());
         assert!(state.complete && state.verified);
         assert!(state.path.contains("模型缓存"));
         assert!(state.path.ends_with("中文模型.gguf"));
 
         assert_eq!(
-            weights_delete(dir, vec!["中文模型.gguf".into()]).unwrap(),
+            delete_fixture(dir, vec!["中文模型.gguf".into()]).unwrap(),
             13
         );
         assert!(!d.join("中文模型.gguf").exists());
@@ -1826,6 +1863,383 @@ mod integrity_tests {
     fn no_emit(_: serde_json::Value) {}
 
     #[test]
+    fn curated_remote_name_and_pin_must_match() {
+        let file = "Flash-Next-DFlash2-config.json";
+        let a = crate::local_package::asset(file).unwrap();
+        let check = |remote, bytes| check_pin(&a.repo, &a.revision, remote, file, bytes, &a.sha256);
+        assert!(check("config.json", a.bytes).is_ok());
+        assert!(check(file, a.bytes).is_err());
+        assert!(check("config.json", a.bytes + 1).is_err());
+        assert!(profile::paths(Path::new("."), &[a]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curated_partial_must_not_follow_links() {
+        let dir = tmpdir();
+        let name = "Flash-Next-DFlash2-config.json";
+        std::os::unix::fs::symlink(dir.join("other"), part_of(&dir.join(name))).unwrap();
+        assert!(check_destination(&dir, name).is_err());
+    }
+
+    #[test]
+    fn one_transfer_reserves_every_shard_until_cancellation_finishes() {
+        let dir = tmpdir();
+        let asset = |local: &str| crate::local_package::Asset {
+            file: local.to_owned(), bytes: 3, sha256: ABC.into(),
+            remote: None, repo: "publisher/model".into(), revision: "a".repeat(40),
+        };
+        let first = asset("folder/local-1.gguf");
+        let second_file = asset("folder/local-2.gguf");
+        let paths = profile::paths(&dir, &[first.clone(), second_file.clone()]).unwrap();
+        let second = BTreeSet::from([dir.join("folder/local-2.gguf.part")]);
+        assert_eq!(paths.len(), 2);
+        let flag = register("split-guard", paths).unwrap();
+        assert!(register("other-guard", second.clone()).is_err());
+        assert!(register("split-guard", BTreeSet::from([dir.join("unrelated.gguf.part")])).is_err());
+        assert!(weights_cancel("split-guard".into()));
+        assert!(flag.load(O::SeqCst));
+        assert!(register("other-guard", second.clone()).is_err());
+        unregister("split-guard");
+        assert!(register("other-guard", second).is_ok());
+        unregister("other-guard");
+        let mut bad_revision = first.clone();
+        bad_revision.revision = "main".into();
+        let mut bad_digest = first;
+        bad_digest.sha256.clear();
+        for bad in [bad_revision, bad_digest, second_file.clone(), asset("../a.gguf")] {
+            assert!(profile::paths(&dir, &[bad, second_file.clone()]).is_err());
+        }
+    }
+
+    #[test]
+    fn candidate_inventory_is_bounded_read_only_and_reports_resume_offsets() {
+        let dir = tmpdir();
+        let read = |files| tauri::async_runtime::block_on(catalog_files(
+            dir.to_string_lossy().into(), files,
+        ));
+        for name in ["", "../other.gguf", "/absolute.gguf"] {
+            assert!(read(vec![(name.to_owned(), 3, ABC.into())]).is_err());
+        }
+        assert!(read(vec![("m.gguf".into(), 3, ABC.into()); 4097]).is_err());
+        assert!(read(vec![("m.gguf".into(), 3, ABC.into())]).is_err());
+        let pin = |name: &str| {
+            let a = crate::local_package::asset(name).unwrap();
+            (a.file.clone(), a.bytes, a.sha256.clone())
+        };
+        let main = pin("Flash-Next-DFlash2-config.json");
+        fs::write(dir.join(format!("{}.part", main.0)), b"a").unwrap();
+        let rows = read(vec![main, pin("Flash-Next-DFlash2-model.safetensors")]).unwrap();
+        assert_eq!(rows[0].partial_bytes, 1);
+        assert!(!rows[0].verified && !rows[0].complete);
+        assert_eq!(rows[1].have_bytes, 0);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    /// The first GET must use the actual resume point, even after a disconnect.
+    fn range_download(dir: &Path, data: &'static str, range: &'static str)
+        -> Result<String, String>
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut block = [0; 1024];
+                let n = socket.read(&mut block).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&block[..n]);
+            }
+            let text = String::from_utf8(buf).unwrap().to_ascii_lowercase();
+            if range.is_empty() {
+                assert!(!text.contains("\r\nrange: "));
+            } else {
+                assert!(text.contains(&format!("range: {range}\r\n")), "{text}");
+            }
+            socket.write_all(format!("HTTP/1.1 {data}").as_bytes()).unwrap();
+        });
+        let result = fetch_inner(
+            "t", "repo/x", "m.gguf", "", dir.to_str().unwrap(), 3, ABC, "pinned",
+            &[url], &AtomicBool::new(false), &no_emit,
+        );
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn completed_partial_verifies_offline_before_looking_for_a_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("m.gguf.part");
+        fs::write(&part, b"abc").unwrap();
+        fetch_inner("t", "repo/x", "m.gguf", "", dir.path().to_str().unwrap(),
+                    3, ABC, "pinned", &[], &AtomicBool::new(false), &no_emit).unwrap();
+        assert!(marker_matches(&dir.path().join("m.gguf"), ABC));
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn cancel_interrupts_silent_headers_and_body_preserving_the_prefix() {
+        for headers_sent in [false, true] {
+            let dir = tmpdir();
+            fs::write(dir.join("m.gguf.part"), b"a").unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let signal = cancel.clone();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|s| s == b"\r\n\r\n") {
+                    let mut buffer = [0u8; 256];
+                    let n = socket.read(&mut buffer).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buffer[..n]);
+                }
+                if headers_sent {
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\n").unwrap();
+                }
+                // Leave the request blocked at the specified network step.
+                std::thread::sleep(Duration::from_millis(80));
+                let start = Instant::now();
+                signal.store(true, Ordering::SeqCst);
+                match socket.read(&mut [0u8]) {
+                    Ok(0) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+                    result => panic!("Transfer connection did not close: {result:?}"),
+                }
+                start.elapsed()
+            });
+            let path = dir.clone();
+            // Match the command's actual blocking-worker runtime context.
+            let result = tauri::async_runtime::block_on(async {
+                tauri::async_runtime::spawn_blocking(move || fetch_inner(
+                    "blocked", "repo/x", "m.gguf", "", path.to_str().unwrap(), 3, ABC,
+                    "pinned", &[url], &cancel, &no_emit,
+                )).await.unwrap()
+            });
+            assert!(result.unwrap_err().contains("cancelled"));
+            let elapsed = server.join().unwrap();
+            eprintln!("Cancel to socket close: {} ms, headers sent: {headers_sent}", elapsed.as_millis());
+            assert!(elapsed < Duration::from_secs(2));
+            assert_eq!(fs::read(dir.join("m.gguf.part")).unwrap(), b"a");
+            assert!(!dir.join("m.gguf").exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "network smoke test of one pinned 4 KiB dependency"]
+    fn live_tiny_pinned_dependency() {
+        check_tiny_pinned_dependency(&["https://huggingface.co".into()]);
+    }
+
+    #[test]
+    #[ignore = "network smoke test using the desktop's default origin and mirror policy"]
+    fn live_default_pinned_dependency() {
+        check_tiny_pinned_dependency(&sources::download_endpoints());
+    }
+
+    fn check_tiny_pinned_dependency(endpoints: &[String]) {
+        let dir = tmpdir();
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string("../../models/qwen3.5-0.8b.json").unwrap(),
+        ).unwrap();
+        let draft = &manifest["mtp_draft"];
+        let part = draft["parts"].as_array().unwrap().last().unwrap();
+        let sha = part["sha256"].as_str().unwrap();
+        let revision = draft["revision"].as_str().unwrap();
+        assert_eq!(sha.len(), 64);
+        assert_eq!(revision.len(), 40);
+        assert_eq!(part["bytes"], 4288);
+        let selected = std::cell::RefCell::new(String::new());
+        let path = fetch_inner(
+            "test", draft["repo"].as_str().unwrap(), part["file"].as_str().unwrap(), "",
+            dir.to_str().unwrap(), 4288, sha, revision, endpoints,
+            &AtomicBool::new(false), &|event| {
+                if let Some(ep) = event["endpoint"].as_str() {
+                    *selected.borrow_mut() = ep.to_owned();
+                }
+            },
+        ).unwrap();
+        let selected = selected.into_inner();
+        assert!(endpoints.contains(&selected));
+        assert!(marker_matches(Path::new(&path), sha));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 4288);
+        eprintln!("Verified 4288 bytes over HTTPS after cancellable reader update ({selected})");
+        fs::remove_file(marker_of(Path::new(&path))).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    /// Real opt-in installation exercise. Keep this out of default tests:
+    /// it transfers about 1.05 GB and retains a disposable bundle for a
+    /// subsequent local engine smoke test. Never touch a configured model dir.
+    #[test]
+    #[ignore = "downloads the pinned Qwen3.5-0.8B bundle into a fresh temporary directory"]
+    fn live_pinned_bundle_into_new_temporary_folder() {
+        exercise_pinned_bundle(None, &["https://huggingface.co".into()]);
+    }
+
+    /// Exercise the same endpoint policy that is used on a fresh desktop.
+    /// This is separate from the explicit-origin test so a successful mirror
+    /// transfer cannot be misreported as a successful direct transfer.
+    #[test]
+    #[ignore = "downloads the entire pinned bundle using desktop default endpoints"]
+    fn live_default_bundle_into_new_temporary_folder() {
+        exercise_pinned_bundle(None, &sources::download_endpoints());
+    }
+
+    /// Re-run the real transfer loop without another network download. Read
+    /// only the exact hard-pinned files from a previous opt-in test run.
+    #[test]
+    #[ignore = "requires a previously downloaded temporary test bundle"]
+    fn replay_verified_temporary_bundle_on_loopback() {
+        let pid: u32 = std::env::var("IDLETOKEN_TEST_BUNDLE_ID").unwrap().parse().unwrap();
+        let source = std::env::temp_dir().join(format!("idletoken-setup-smoke-{pid}"));
+        exercise_pinned_bundle(Some(&source), &[]);
+    }
+
+    pub(super) fn serve_pinned_file(path: &Path) -> (String, std::thread::JoinHandle<()>) {
+        let mut file = fs::File::open(path).unwrap();
+        let bytes = file.metadata().unwrap().len();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|s| s == b"\r\n\r\n") {
+                let mut buffer = [0u8; 512];
+                let n = socket.read(&mut buffer).unwrap();
+                assert!(n > 0 && request.len() < 8192);
+                request.extend_from_slice(&buffer[..n]);
+            }
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {bytes}\r\n\r\n").unwrap();
+                assert_eq!(std::io::copy(&mut file, &mut socket).unwrap(), bytes);
+        });
+        (endpoint, server)
+    }
+
+    fn exercise_pinned_bundle(replay: Option<&Path>, endpoints: &[String]) {
+        let dir = std::env::temp_dir().join(format!("idletoken-setup-smoke-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        eprintln!("Temporary setup smoke id {}", std::process::id());
+        let man: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string("../../models/qwen3.5-0.8b.json").unwrap(),
+        ).unwrap();
+        let model = man["variants"].as_array().unwrap().iter()
+            .find(|v| v["quant"] == "Q4_K_M").unwrap();
+        assert_eq!(model["mtp_draft_compatible"], true);
+        let mut file_count = 0;
+        let mut bytes = 0;
+        for (source, prefix) in [(model, ""), (&man["mmproj"], "qwen3.5-0.8b-"),
+                                 (&man["mtp_draft"], "qwen3.5-0.8b-mtp-")] {
+            let repo = source["repo"].as_str().unwrap();
+            let revision = source["revision"].as_str().unwrap();
+            assert_eq!(revision.len(), 40);
+            let parts = source["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let size = source["bytes"].as_u64().unwrap_or_else(|| {
+                source["layer_weight_bytes"].as_u64().unwrap()
+                    + source["shared_weight_bytes"].as_u64().unwrap()
+            });
+            let first = size - parts.iter().map(|p| p["bytes"].as_u64().unwrap()).sum::<u64>();
+            for (index, part) in std::iter::once(source).chain(parts).enumerate() {
+                let name = part[if index == 0 { "gguf" } else { "file" }].as_str().unwrap();
+                let expected = if index == 0 { first } else { part["bytes"].as_u64().unwrap() };
+                let local = format!("{prefix}{name}");
+                let sha = part["sha256"].as_str().unwrap();
+                assert_eq!(sha.len(), 64);
+                let server = replay.map(|source| serve_pinned_file(&source.join(&local)));
+                let origins = match &server {
+                    Some((endpoint, _)) => std::slice::from_ref(endpoint),
+                    None => endpoints,
+                };
+                let selected = std::cell::RefCell::new(String::new());
+                let path = fetch_inner(
+                    "setup-smoke", repo, name, &local, dir.to_str().unwrap(), expected, sha,
+                    revision, origins, &AtomicBool::new(false), &|event| {
+                        if let Some(ep) = event["endpoint"].as_str() {
+                            *selected.borrow_mut() = ep.to_owned();
+                        }
+                    },
+                ).unwrap();
+                let selected = selected.into_inner();
+                assert!(origins.contains(&selected));
+                assert!(marker_matches(Path::new(&path), sha));
+                let actual = fs::metadata(&path).unwrap().len();
+                assert_eq!(actual, expected);
+                if let Some((_, server)) = server {
+                    server.join().unwrap();
+                    fs::remove_file(marker_of(Path::new(&path))).unwrap();
+                    fs::remove_file(path).unwrap();
+                }
+                bytes += actual;
+                file_count += 1;
+                eprintln!("Verified {local} {actual} bytes ({selected})");
+            }
+        }
+        assert_eq!(file_count, 20);
+        assert_eq!(bytes, 1_040_374_432u64);
+        if replay.is_some() { fs::remove_dir(dir).unwrap(); }
+        eprintln!("Verified {file_count} files, {bytes} bytes");
+    }
+
+    #[test]
+    fn interruption_then_restart_resumes_at_the_saved_offset() {
+        let dir = tmpdir();
+        let first = range_download(&dir, "200 OK\r\nContent-Length: 3\r\n\r\na", "");
+        assert!(first.is_err());
+        assert_eq!(fs::read(dir.join("m.gguf.part")).unwrap(), b"a");
+        let second = range_download(&dir,
+            "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbc",
+            "bytes=1-");
+        assert!(second.is_ok(), "{second:?}");
+        assert!(marker_matches(&dir.join("m.gguf"), ABC));
+        assert!(!dir.join("m.gguf.part").exists());
+    }
+
+    #[test]
+    fn ignored_range_never_discards_or_appends_to_the_saved_prefix() {
+        let dir = tmpdir();
+        fs::write(dir.join("m.gguf.part"), b"a").unwrap();
+        let result = range_download(&dir,
+            "200 OK\r\nContent-Length: 3\r\n\r\nabc", "bytes=1-");
+        assert!(result.unwrap_err().contains("[WEIGHTS_BAD_RANGE]"));
+        assert_eq!(fs::read(dir.join("m.gguf.part")).unwrap(), b"a");
+        assert!(!dir.join("m.gguf").exists());
+    }
+
+    #[test]
+    fn wrong_range_or_changed_source_preserves_the_partial() {
+        let dir = tmpdir();
+        fs::write(dir.join("m.gguf.part"), b"a").unwrap();
+        for reply in [
+            "206 Partial Content\r\nContent-Range: bytes 0-1/3\r\nContent-Length: 2\r\n\r\nab",
+            "206 Partial Content\r\nContent-Range: bytes 1-2/4\r\nContent-Length: 2\r\n\r\nbc",
+            "206 Partial Content\r\nContent-Length: 2\r\n\r\nbc",
+            "200 OK\r\nContent-Length: 1\r\n\r\na",
+        ] {
+            let result = range_download(&dir, reply, "bytes=1-");
+            assert!(result.unwrap_err().contains("[WEIGHTS_BAD_RANGE]"));
+            assert_eq!(fs::read(dir.join("m.gguf.part")).unwrap(), b"a");
+            assert!(!dir.join("m.gguf").exists());
+        }
+    }
+
+    #[test]
+    fn resumed_wrong_bytes_never_promote() {
+        let dir = tmpdir();
+        fs::write(dir.join("m.gguf.part"), b"a").unwrap();
+        let result = range_download(&dir,
+            "206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbd",
+            "bytes=1-");
+        assert!(result.unwrap_err().contains("[WEIGHTS_SHA256_MISMATCH]"));
+        assert!(!dir.join("m.gguf.part").exists());
+        assert!(!dir.join("m.gguf").exists());
+    }
+
+    #[test]
     fn promotion_accepts_a_matching_file_and_leaves_a_marker() {
         let d = tmpdir();
         let part = d.join("m.gguf.part");
@@ -1844,7 +2258,7 @@ mod integrity_tests {
         fs::write(d.join("m.gguf.part"), b"ab").unwrap();
         let cancel = AtomicBool::new(false);
         assert!(
-            !weights_state(d.to_string_lossy().into(), "m.gguf".into(), 3, ABC.into()).complete
+            !inspect_file(d.to_string_lossy().into(), "m.gguf".into(), 3, ABC.into()).complete
         );
         fetch_inner(
             "t",
@@ -1860,7 +2274,7 @@ mod integrity_tests {
             &no_emit,
         )
         .unwrap();
-        let state = weights_state(d.to_string_lossy().into(), "m.gguf".into(), 3, ABC.into());
+        let state = inspect_file(d.to_string_lossy().into(), "m.gguf".into(), 3, ABC.into());
         assert!(state.complete && state.verified);
         assert!(!d.join("m.gguf.part").exists());
     }
@@ -1965,11 +2379,33 @@ mod integrity_tests {
         write_verified_marker(&d.join("mmproj-F16.gguf"), marker).unwrap();
     }
 
+    fn adopt_fixture(
+        dir: String, from: String, to: String, bytes: u64, sha: String,
+    ) -> bool {
+        let home = tempfile::tempdir().unwrap();
+        adopt_using(dir, from, to, bytes, sha, |root| DirectoryLock::open_in(root, home.path()))
+    }
+
+    #[test]
+    fn migration_cannot_move_a_tower_in_use_by_another_application() {
+        let d = tmpdir();
+        let home = tempfile::tempdir().unwrap();
+        legacy_tower(&d, b"abc", ABC);
+        let _held = DirectoryLock::open_in(&d, home.path()).unwrap();
+        assert!(!adopt_using(
+            d.to_string_lossy().into(), "mmproj-F16.gguf".into(),
+            "old-mmproj-F16.gguf".into(), 3, ABC.into(),
+            |root| DirectoryLock::open_in(root, home.path()),
+        ));
+        assert!(marker_matches(&d.join("mmproj-F16.gguf"), ABC));
+        assert!(!d.join("old-mmproj-F16.gguf").exists());
+    }
+
     #[test]
     fn adopt_claims_a_marked_tower_and_takes_its_marker_along() {
         let d = tmpdir();
         legacy_tower(&d, b"abc", ABC);
-        assert!(weights_adopt(
+        assert!(adopt_fixture(
             d.to_string_lossy().into(),
             "mmproj-F16.gguf".into(),
             "qwen3.5-9b-mmproj-F16.gguf".into(),
@@ -1992,7 +2428,7 @@ mod integrity_tests {
         let d = tmpdir();
         let other = "0000000000000000000000000000000000000000000000000000000000000000";
         legacy_tower(&d, b"abd", other);
-        assert!(!weights_adopt(
+        assert!(!adopt_fixture(
             d.to_string_lossy().into(),
             "mmproj-F16.gguf".into(),
             "qwen3.5-9b-mmproj-F16.gguf".into(),
@@ -2009,7 +2445,7 @@ mod integrity_tests {
         // UI thread's probe. The download path adopts this one instead.
         let d = tmpdir();
         fs::write(d.join("mmproj-F16.gguf"), b"abc").unwrap();
-        assert!(!weights_adopt(
+        assert!(!adopt_fixture(
             d.to_string_lossy().into(),
             "mmproj-F16.gguf".into(),
             "qwen3.5-9b-mmproj-F16.gguf".into(),
@@ -2025,7 +2461,7 @@ mod integrity_tests {
         legacy_tower(&d, b"abc", ABC);
         // Wrong declared size: the two 27B towers are 448 bytes apart, so this
         // check has to be exact.
-        assert!(!weights_adopt(
+        assert!(!adopt_fixture(
             d.to_string_lossy().into(),
             "mmproj-F16.gguf".into(),
             "qwen3.5-9b-mmproj-F16.gguf".into(),
@@ -2034,7 +2470,7 @@ mod integrity_tests {
         ));
         // And a destination that already exists is never replaced.
         fs::write(d.join("qwen3.5-9b-mmproj-F16.gguf"), b"keep").unwrap();
-        assert!(!weights_adopt(
+        assert!(!adopt_fixture(
             d.to_string_lossy().into(),
             "mmproj-F16.gguf".into(),
             "qwen3.5-9b-mmproj-F16.gguf".into(),
@@ -2053,7 +2489,7 @@ mod integrity_tests {
         legacy_tower(&d, b"abc", ABC);
         for bad in ["../escaped.gguf", "/etc/passwd.gguf", "sub/../../x.gguf"] {
             assert!(
-                !weights_adopt(
+                !adopt_fixture(
                     d.to_string_lossy().into(),
                     "mmproj-F16.gguf".into(),
                     bad.into(),
@@ -2095,6 +2531,32 @@ mod integrity_tests {
     }
 
     #[test]
+    fn marker_write_failure_preserves_verified_bytes_for_local_retry() {
+        // A directory at the receipt name makes atomic persistence fail
+        // deterministically on all platforms, even in root-run containers.
+        for partial in [false, true] {
+            let dir = tmpdir();
+            let path = dir.join("model.gguf");
+            let part = part_of(&path);
+            let receipt = marker_of(&path);
+            fs::create_dir(&receipt).unwrap();
+            fs::write(if partial { &part } else { &path }, b"abc").unwrap();
+            let cancel = AtomicBool::new(false);
+            let result = if partial {
+                promote_verified(&part, &path, ABC, "t", &cancel, &no_emit)
+            } else {
+                ensure_final_verified(&path, ABC, "t", &cancel, &no_emit)
+            };
+            assert_eq!(result.unwrap_err(), "DISK_UNAVAILABLE");
+            assert_eq!(fs::read(&path).unwrap(), b"abc");
+            assert!(!part.exists() && !marker_matches(&path, ABC));
+            fs::remove_dir(&receipt).unwrap();
+            ensure_final_verified(&path, ABC, "t", &cancel, &no_emit).unwrap();
+            assert!(marker_matches(&path, ABC));
+        }
+    }
+
+    #[test]
     fn legacy_file_verifies_once_then_hits_the_marker() {
         let d = tmpdir();
         let fin = d.join("m.gguf");
@@ -2116,14 +2578,73 @@ mod integrity_tests {
         fs::write(&fin, b"abc").unwrap();
         let cancel = AtomicBool::new(false);
         ensure_final_verified(&fin, ABC, "t", &cancel, &no_emit).unwrap();
-        // Force a later timestamp even on filesystems with coarse resolution.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // No sleep. The receipt must already be unambiguous on return.
         fs::write(&fin, b"abd").unwrap();
         assert!(!marker_matches(&fin, ABC));
-        let state = weights_state(d.to_string_lossy().into(), "m.gguf".into(), 3, ABC.into());
+        let state = inspect_file(d.to_string_lossy().into(), "m.gguf".into(), 3, ABC.into());
         assert!(state.complete && !state.verified);
         let err = ensure_final_verified(&fin, ABC, "t", &cancel, &no_emit).unwrap_err();
-        assert!(err.contains("WEIGHTS_SHA256_MISMATCH"));
+        assert!(err.contains("WEIGHTS_FILE_CONFLICT"));
+    }
+
+    #[test]
+    fn marker_colliding_file_times_require_a_local_recheck() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("legacy.gguf");
+        let receipt = marker_of(&file);
+        let cancel = AtomicBool::new(false);
+        for bytes in [b"abc", b"bad"] {
+            fs::write(&file, bytes).unwrap();
+            // Simulate an old same-tick overwrite deterministically. All
+            // fingerprint fields match, including the inode and ctime.
+            let marker = WeightVerification {
+                version: 1,
+                sha256: ABC.into(),
+                file: weight_fingerprint(&file).unwrap(),
+            };
+            fs::write(&receipt, serde_json::to_vec(&marker).unwrap()).unwrap();
+            let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+            fs::File::options().write(true).open(&receipt).unwrap()
+                .set_modified(stamp).unwrap();
+            assert_eq!(fs::metadata(&receipt).unwrap().modified().unwrap(), stamp);
+            assert!(!marker_matches(&file, ABC));
+            let result = ensure_final_verified(&file, ABC, "test", &cancel, &no_emit);
+            if bytes == b"abc" {
+                result.unwrap();
+                assert!(marker_matches(&file, ABC));
+            } else {
+                assert!(result.unwrap_err().contains("WEIGHTS_FILE_CONFLICT"));
+                assert!(!marker_matches(&file, ABC));
+            }
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn marker_never_certifies_a_substituted_same_size_file() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("shard.gguf");
+        let cancel = AtomicBool::new(false);
+        fs::write(&file, b"abc").unwrap();
+        let original = fs::metadata(&file).unwrap().modified().unwrap();
+        let (digest, verified) = verify_weight_bytes(&file, "test", &cancel, &no_emit).unwrap();
+        assert_eq!(digest, ABC);
+        let kept = root.path().join("original");
+        fs::rename(&file, &kept).unwrap();
+        fs::write(&file, b"bad").unwrap();
+        fs::File::options().write(true).open(&file).unwrap()
+            .set_modified(original).unwrap();
+        for renamed in [false, true] {
+            assert_eq!(
+                publish_receipt(&file, ABC, &verified, renamed, &cancel).unwrap_err(),
+                VERIFY_CHANGED
+            );
+            assert!(!marker_of(&file).exists());
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"bad");
+        assert_eq!(fs::read(&kept).unwrap(), b"abc");
+        publish_receipt(&kept, ABC, &verified, true, &cancel).unwrap();
+        assert!(marker_matches(&kept, ABC));
     }
 
     #[test]
@@ -2150,14 +2671,14 @@ mod integrity_tests {
     }
 
     #[test]
-    fn legacy_corrupted_file_is_deleted_and_reported() {
+    fn existing_file_with_a_different_digest_is_preserved() {
         let d = tmpdir();
         let fin = d.join("m.gguf");
         fs::write(&fin, b"abd").unwrap();
         let cancel = AtomicBool::new(false);
         let e = ensure_final_verified(&fin, ABC, "t", &cancel, &no_emit).unwrap_err();
-        assert!(e.contains("WEIGHTS_SHA256_MISMATCH"), "got: {e}");
-        assert!(!fin.exists());
+        assert!(e.contains("WEIGHTS_FILE_CONFLICT"), "got: {e}");
+        assert_eq!(fs::read(&fin).unwrap(), b"abd");
     }
 
     #[test]
@@ -2186,17 +2707,17 @@ mod integrity_tests {
         let dir = d.to_string_lossy().into_owned();
         fs::write(d.join("m.gguf"), b"abc").unwrap();
         // Complete but never verified.
-        let s = weights_state(dir.clone(), "m.gguf".into(), 0, ABC.into());
+        let s = inspect_file(dir.clone(), "m.gguf".into(), 0, ABC.into());
         assert!(s.complete && !s.verified);
         // No hash pinned: nothing to verify, not blocked.
-        let s = weights_state(dir.clone(), "m.gguf".into(), 0, String::new());
+        let s = inspect_file(dir.clone(), "m.gguf".into(), 0, String::new());
         assert!(s.complete && s.verified);
         // Marker present and matching.
         write_verified_marker(&d.join("m.gguf"), ABC).unwrap();
-        let s = weights_state(dir.clone(), "m.gguf".into(), 0, ABC.into());
+        let s = inspect_file(dir.clone(), "m.gguf".into(), 0, ABC.into());
         assert!(s.complete && s.verified);
         // Marker for a different hash (uppercase compare also covered).
-        let s = weights_state(dir, "m.gguf".into(), 0, "AB".repeat(32));
+        let s = inspect_file(dir, "m.gguf".into(), 0, "AB".repeat(32));
         assert!(s.complete && !s.verified);
     }
 
@@ -2205,7 +2726,7 @@ mod integrity_tests {
         let d = tmpdir();
         fs::write(d.join("m.gguf"), b"abc").unwrap();
         fs::write(d.join("m.gguf.sha256"), ABC).unwrap();
-        weights_delete(d.to_string_lossy().into(), vec!["m.gguf".into()]).unwrap();
+        delete_fixture(d.to_string_lossy().into(), vec!["m.gguf".into()]).unwrap();
         assert!(
             !d.join("m.gguf.sha256").exists(),
             "an orphaned marker would bless a future download it never saw"

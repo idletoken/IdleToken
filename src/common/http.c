@@ -1,7 +1,7 @@
-/* IdleToken Cluster — minimal HTTP/1.1 helpers. See include/idletoken_http.h. */
+/* IdleToken — minimal HTTP/1.1 helpers. See include/idletoken_local_http.h. */
 
-#include "idletoken_http.h"
-#include "idletoken_net.h"
+#include "idletoken_local_http.h"
+#include "idletoken_local_net.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -448,17 +448,23 @@ int idletoken_http_send_sse_head(int conn_fd) {
 
 int idletoken_http_sse_event(int conn_fd, const char *event,
                           const char *data, size_t data_len) {
-    /* "event: <name>\ndata: " prefix (or just "data: "), then the payload,
-     * then the blank-line frame terminator. Three writes keep this
-     * allocation-free; the extra syscalls are noise next to a decode step. */
-    char pre[128];
+    /* A speculative decode step can deliver many small events at once.
+     * Send each complete event in one write without waiting for its siblings.
+     * Keep the old prefix limit and stream larger payloads without copying. */
+    char frame[1024];
+    enum { prefix_cap = 128 };
     int n;
     if (event && event[0])
-        n = snprintf(pre, sizeof(pre), "event: %s\ndata: ", event);
+        n = snprintf(frame, prefix_cap, "event: %s\ndata: ", event);
     else
-        n = snprintf(pre, sizeof(pre), "data: ");
-    if (n < 0 || (size_t)n >= sizeof(pre)) { errno = EOVERFLOW; return -1; }
-    if (idletoken_sendall(conn_fd, pre, (size_t)n) < 0) return -1;
+        n = snprintf(frame, prefix_cap, "data: ");
+    if (n < 0 || n >= prefix_cap) { errno = EOVERFLOW; return -1; }
+    if (data_len <= sizeof(frame) - (size_t)n - 2) {
+        if (data_len) memcpy(frame + n, data, data_len);
+        memcpy(frame + n + data_len, "\n\n", 2);
+        return idletoken_sendall(conn_fd, frame, (size_t)n + data_len + 2) < 0 ? -1 : 0;
+    }
+    if (idletoken_sendall(conn_fd, frame, (size_t)n) < 0) return -1;
     if (data_len > 0 && idletoken_sendall(conn_fd, data, data_len) < 0) return -1;
     return idletoken_sendall(conn_fd, "\n\n", 2) < 0 ? -1 : 0;
 }

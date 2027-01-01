@@ -1,31 +1,11 @@
-// Pluggable model interface (design philosophy 14 + acceptance P5 +
-// docs/multi-model-design.md §3.1): the client selects a model through this
-// registry, it never hard-codes any model into the splitting/API core.
-// The registry is GENERATED from the repo-root models/<id>.json manifests —
-// the same single source of truth the engine-side registry
-// (src/common/model.c) mirrors. Adding a model = adding a manifest (+ an
-// engine backend that can run it); no UI or planner changes.
-import dsv4 from "../../models/deepseek-v4-flash.json";
-import dsv4pro from "../../models/deepseek-v4-pro.json";
-import qwen38b from "../../models/qwen3-8b.json";
-import qwen3508b from "../../models/qwen3.5-0.8b.json";
-import qwen352b from "../../models/qwen3.5-2b.json";
-import qwen354b from "../../models/qwen3.5-4b.json";
-import qwen359b from "../../models/qwen3.5-9b.json";
-import qwen3527b from "../../models/qwen3.5-27b.json";
-import qwen3827b from "../../models/qwen3.8-27b.json";
-import qwen3535ba3b from "../../models/qwen3.5-35b-a3b.json";
-import qwen35122ba10b from "../../models/qwen3.5-122b-a10b.json";
-import qwen35397ba17b from "../../models/qwen3.5-397b-a17b.json";
-import glm52 from "../../models/glm-5.2.json";
-import kimiK25 from "../../models/kimi-k2.5.json";
-import gptOss20b from "../../models/gpt-oss-20b.json";
-import gptOss120b from "../../models/gpt-oss-120b.json";
-
+import { watchCatalog } from "./distribution";
+import { localManifests, type LocalProfile, type LocalAsset } from "./localModels";
 // One selectable precision of a model (small-model-design.md §3.1). The
 // top-level layer_weight_bytes/shared_weight_bytes mirror the default variant,
 // so quant-unaware code (toSpec/capacity) keeps working unchanged.
 export interface ModelVariant {
+  localProfile?: LocalProfile;
+  localDependencies?: LocalAsset[];
   quant: string; // "Q4_K_M" .. "BF16"; matches the engine ASSIGN_PLAN.quant
   layer_weight_bytes: number;
   shared_weight_bytes: number;
@@ -76,7 +56,7 @@ export interface ModelManifest {
   id: string;
   label: string;
   family: string;
-  backend: "ds4" | "ds4x" | "llamacpp";
+  backend: "ds4" | "ds4x" | "llamacpp" | "local";
   arch: string;
   available: boolean;
   // Technical placement capability, not the default. "cluster" means the
@@ -85,11 +65,8 @@ export interface ModelManifest {
   // default is decided from the selected precision and current hardware.
   deployment: "single-node" | "cluster";
   license: string;
-  /** False keeps a locally runnable model out of the paid service-sharing
-   * marketplace when its weight licence does not permit that use. Missing is
-   * the backwards-compatible true value. The gateway enforces the actual
-   * fail-closed catalogue gate; the client keeps the metadata for display. */
-  marketplace_allowed?: boolean;
+  /** Identity of the immutable snapshot used for this presentation. */
+  catalogOrigin?: string;
   params_summary: string;
   n_layers: number;
   n_embd: number;
@@ -167,6 +144,7 @@ export interface ModelManifest {
     kind: string;
     bytes_per_token_per_layer: number;
     state_bytes_per_layer?: number;
+    mtp_replay_bytes_per_seq?: number;
     full_attention_interval?: number;
     /** DeepSeek4 whole-model f16 cache geometry from the GGUF plus the pinned
      * engine's padded raw/CSA/HCA allocation. */
@@ -229,25 +207,13 @@ export interface ModelSpec {
   totalLayers: number;
   approxWeightsBytes: number;
   available: boolean; // false = shown greyed out; backend or validation is not ready
-  backend: "ds4" | "ds4x" | "llamacpp";
+  backend: ModelManifest["backend"];
   contextMax: number;
   note?: string;
 }
 
-// WARNING: this list must agree with the engine registry (src/common/model.c).
-// On 2026-08-08 it turned out to be missing four models: the engine could run
-// qwen3.5-4b/9b/27b/35b-a3b, but they were absent from the client's dropdown, so
-// users could not select them even though `idletoken-worker --advise` listed them
-// as runnable. That is this repo's recurring "two hand-maintained copies drift"
-// problem, except this time the client's copy drifted
-// (model_manifest_check.py compares models/*.json against model.c and does not
-// cover this file).
-const MANIFESTS = [
-  dsv4, dsv4pro,
-  qwen3508b, qwen352b, qwen354b, qwen359b, qwen3527b, qwen3535ba3b,
-  qwen35122ba10b, qwen35397ba17b, qwen38b, qwen3827b,
-  glm52, kimiK25, gptOss20b, gptOss120b,
-] as ModelManifest[];
+// Synchronous, independent of probe success and module import order.
+const MANIFESTS = localManifests();
 
 /** Parameter counts only — "304B · 13B active", nothing else. The manifest's
  *  params_summary also carries layer counts (rendered separately by every list
@@ -301,37 +267,7 @@ function toSpec(m: ModelManifest): ModelSpec {
 
 export const MODELS: ModelSpec[] = MANIFESTS.map(toSpec);
 
-/**
- * Families withdrawn from the client (product decision). 2026-08-25: the
- * original Qwen3 generation. Qwen3.5 was briefly withdrawn on 2026-09-02 and
- * restored on 2026-09-05; the complete eight-model family is selectable.
- *
- * Delisted, NOT deleted: the manifests stay imported and the engine registry is
- * untouched, so these can come back by removing a string from the set below.
- * (Contrast qwen3.8-2.4t-a95b, removed outright on 2026-09-02 — its shipped
- * quant does not load on the pinned engine and it is not coming back.)
- * The manifests stay imported on purpose — weights already on disk keep their
- * names (describeGguf) and a stored selection still resolves via getManifest —
- * but nothing user-facing lists them, and isAvailable() saying "no" makes the
- * settings loader migrate a stored selection of a delisted model back to the
- * default model.
- */
-const DELISTED_FAMILIES = new Set(["qwen3"]);
-
-/**
- * The models a user can actually pick.
- *
- * `MODELS` still holds every manifest, because `getModel`/`getManifest` must be
- * able to resolve an id that is no longer offered (a stored setting, a cluster
- * reporting what it serves). But nothing user-facing should list a model the
- * engine cannot run: a greyed-out row with a "coming soon" badge is a promise
- * in the settings panel, and it pushed the four models that DO run below the
- * fold. Roadmap belongs in the docs, not in a picker. Delisted families are
- * excluded here for the same reason, even though the engine CAN run them.
- */
-export const AVAILABLE_MODELS: ModelSpec[] = MODELS.filter(
-  (m) => m.available && !DELISTED_FAMILIES.has(m.family)
-);
+export const AVAILABLE_MODELS = MODELS.filter(m => m.available);
 
 /**
  * Models grouped into picker cards (2026-08-15; regrouped 2026-08-21).
@@ -376,6 +312,8 @@ export interface ModelBrand {
 // sorts to the end, which is the right default for a manifest that landed
 // after this table was last edited.
 const BRAND_OF: { family: string; id: string; label: string }[] = [
+  { family: "qwen4", id: "qwen4", label: "Qwen4" },
+  { family: "muse", id: "muse", label: "Muse" },
   { family: "qwen3.8", id: "qwen3.8", label: "Qwen3.8" },
   { family: "qwen3.5", id: "qwen3.5", label: "Qwen3.5" },
   { family: "deepseek", id: "deepseek-v4", label: "DeepSeek V4" },
@@ -396,7 +334,7 @@ export function brandOf(family: string): { id: string; label: string } {
 }
 
 /** The picker's data: one card per family, models smallest-first inside it. */
-export const MODEL_BRANDS: ModelBrand[] = (() => {
+function collectBrands(): ModelBrand[] {
   const by = new Map<string, ModelBrand>();
   for (const m of AVAILABLE_MODELS) {
     const b = brandOf(m.family);
@@ -413,9 +351,19 @@ export const MODEL_BRANDS: ModelBrand[] = (() => {
     return i < 0 ? BRAND_OF.length : i;
   };
   return [...by.values()].sort((a, b) => rank(a.id) - rank(b.id));
-})();
+}
 
-export const DEFAULT_MODEL_ID = "deepseek-v4-flash";
+export const MODEL_BRANDS = collectBrands();
+watchCatalog(() => {
+  const manifests = localManifests();
+  const models = manifests.map(toSpec);
+  MANIFESTS.splice(0, MANIFESTS.length, ...manifests);
+  MODELS.splice(0, MODELS.length, ...models);
+  AVAILABLE_MODELS.splice(0, AVAILABLE_MODELS.length, ...models.filter(m => m.available));
+  MODEL_BRANDS.splice(0, MODEL_BRANDS.length, ...collectBrands());
+});
+
+export const DEFAULT_MODEL_ID = "qwen4-35b-a3b";
 
 // The curated registry is the WHOLE selectable set. The open intake (WS-D1:
 // pick any GGUF file / HF repo, sentinel id "local-gguf") was removed on
@@ -434,11 +382,20 @@ export function isAvailable(id: string): boolean {
 }
 
 export function getModel(id: string): ModelSpec {
-  return MODELS.find((m) => m.id === id) ?? MODELS[0];
+  return MODELS.find((m) => m.id === id) ?? toSpec(getManifest(id));
 }
 
 export function getManifest(id: string): ModelManifest {
-  return MANIFESTS.find((m) => m.id === id) ?? MANIFESTS[0];
+  // Keep a saved ID displayable while it is missing. No other model's
+  // weights, precision or permissions can be inherited through this lookup.
+  return MANIFESTS.find((m) => m.id === id) ?? {
+    id, label: id, family: "", arch: "", license: "", backend: "local", available: false,
+    deployment: "single-node", params_summary: "",
+    n_layers: 0, n_embd: 0, hc_streams: 0, n_vocab: 0, layer_weight_bytes: 0,
+    shared_weight_bytes: 0, context_max: 0, split: { boundary_multiple: 1 },
+    kv: { kind: "local", bytes_per_token_per_layer: 0 }, overhead_base_bytes: 0,
+    default_gguf: "", variants: [], chat_template: "", sources: [],
+  };
 }
 
 /** Exact-id MoE check for placement/resource UI. Unlike getManifest(), an
@@ -535,20 +492,14 @@ export function defaultQuant(id: string): string {
 
 // The precision menu (empty when the model has no explicit variants).
 export function quantOptions(id: string): ModelVariant[] {
-  return getManifest(id).variants ?? [];
+  const variants = MANIFESTS.find(m => m.id === id)?.variants ?? [];
+  return variants.filter((v, i) => variants.findIndex(x => x.quant === v.quant) === i);
 }
 
-// Resolve a variant by quant name, falling back to the default. Returns
-// undefined only for models with no variant table (use the ModelSpec scalars).
-export function getVariant(id: string, quant?: string): ModelVariant | undefined {
-  const vs = getManifest(id).variants;
-  if (!vs || vs.length === 0) return undefined;
-  if (quant) {
-    const hit = vs.find((v) => v.quant === quant);
-    if (hit) return hit;
-  }
-  const def = defaultQuant(id);
-  return vs.find((v) => v.quant === def) ?? vs[0];
+// A precision label can identify several packages. A pinned key is exact.
+export function getVariant(id: string, quant?: string, packageKey?: string): ModelVariant | undefined {
+  return MANIFESTS.find(m => m.id === id)?.variants?.find(v =>
+    (!quant || v.quant === quant) && (!packageKey || v.localProfile?.key === packageKey));
 }
 
 // Whole-model weight bytes at the selected precision (variant if present, else
@@ -713,7 +664,7 @@ export function hasMtp(m: ModelManifest, quant: string): boolean {
  * prompt tokens during prefill. A shared output head can run on a worker, so
  * each active GPU reserves a conservative complete draft compute buffer.
  * Native runtime admission separates its unified/discrete pools exactly.
- * Target recurrent rollback is in kvBytesForContext. Embedded draft weights
+ * Target recurrent replay storage is in kvBytesForContext. Embedded draft weights
  * are already counted; external draft tensor bytes are added here once.
  * An unmeasured enabled draft is unknown, never a zero-byte draft. */
 export function mtpBytesForContext(
@@ -770,7 +721,8 @@ export function kvBytesForContext(m: ModelManifest, ctx: number, quant: string):
     const full = Math.ceil(m.n_layers / interval);
     const linear = m.n_layers - full;
     return m.kv.bytes_per_token_per_layer * full * ctx * scale
-      + (m.kv.state_bytes_per_layer ?? 0) * linear * (hasMtp(m, quant) ? 4 : 1);
+      + (m.kv.state_bytes_per_layer ?? 0) * linear
+      + (hasMtp(m, quant) ? m.kv.mtp_replay_bytes_per_seq! : 0);
   }
   return m.kv.bytes_per_token_per_layer * m.n_layers * ctx * scale;
 }
@@ -1164,6 +1116,11 @@ export function estimateClusterCapacity(
   // Size the SELECTED precision (falls back to the manifest scalars when the
   // model has no variant menu) so the guidance tracks the quant dropdown.
   const v = getVariant(model.id, quant);
+  // Local packages require asynchronous native planning.
+  if (man.backend === "local") return {
+    needBytes: NaN, haveBytes: mem.vram_usable, gapBytes: NaN,
+    hostableLayers: 0, workspaceComplete: false, nodes: 1,
+  };
   const layerBytes = v ? v.layer_weight_bytes : man.layer_weight_bytes;
   const sharedBytes = v ? v.shared_weight_bytes : man.shared_weight_bytes;
   const weightBytes = layerBytes + sharedBytes;
@@ -1255,7 +1212,7 @@ export function pickBestFittingModel(
   mem: { vram_usable: number; ram_usable: number; unified_memory: boolean },
   ctx: number
 ): { modelId: string; quant: string } {
-  const usable = AVAILABLE_MODELS;
+  const usable = AVAILABLE_MODELS.filter(m => m.backend !== "local");
   if (usable.length === 0) return { modelId: DEFAULT_MODEL_ID, quant: defaultQuant(DEFAULT_MODEL_ID) };
   const bytes = (m: ModelSpec) => weightsBytesForQuant(m, defaultQuant(m.id));
   const desc = [...usable].sort((a, b) => bytes(b) - bytes(a));

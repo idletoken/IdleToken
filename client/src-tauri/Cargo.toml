@@ -1,84 +1,34 @@
 [package]
-name = "idletoken-client"
-version = "0.1.94"
-description = "IdleToken desktop/mobile client"
+name = "idletoken-local"
+version = "0.1.95"
+description = "IdleToken local inference desktop host"
 authors = ["IdleToken"]
+license = "Apache-2.0"
 edition = "2021"
 rust-version = "1.77"
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-# tray-icon + image-png: the app has to keep serving after its window is closed
-# (a cluster node is a background service, not a document editor), so the tray
-# is the only remaining way back to it. image-png is what `Image::from_bytes`
-# needs to decode the bundled icon.
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
-# Native open-file dialog for the open-model picker (WS-D1): picking a local
-# GGUF needs a real filesystem path, which the webview's own file input does
-# not expose. Same "three OS conventions we should not re-implement" reasoning
-# as autostart.
 tauri-plugin-dialog = "2"
-# In-app update was removed on 2026-09-02 (user ruling): updating means
-# downloading the current installer, so there is no update feed, no signed
-# update artifact and no `tauri-plugin-updater`.
-# "Launch at login" across the three platforms (registry Run key / .desktop
-# autostart entry / LaunchAgent plist). Same reasoning: three OS conventions we
-# would otherwise re-implement and get subtly wrong on one of them.
-tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Integrity gate for downloaded weights (weights.rs): curated manifests pin
-# each GGUF's SHA-256 and the client refuses to promote or serve a file that
-# does not match. A hash we implement ourselves is not evidence of anything,
-# so the crate is justified despite the bundle-size constraint.
 sha2 = "0.10"
-# OS entropy for the roster's per-member tokens and the discovery beacon's
-# session id/nonce (pairing.rs). It has to come from the operating system's
-# CSPRNG: a token an attacker can predict is not a token, and the beacon's
-# nonce is the thing that must not be a function of anything guessable. Already
-# in the tree as a transitive dependency of tauri, so this costs no new code.
+ring = "0.17"
+flate2 = "1"
+tempfile = "3"
 getrandom = "0.2"
-# Enumerate every IPv4 interface for LAN discovery.  Asking the OS which
-# address it would use for an Internet destination is not LAN discovery: a VPN
-# can become the default route and make an otherwise healthy local cluster
-# advertise loopback/the tunnel instead of Ethernet or Wi-Fi.
-if-addrs = "0.15"
-# Backoff sleeps in the engine supervisor; tauri's async runtime is tokio.
 tokio = { version = "1", features = ["time"] }
-# Weight downloads (weights.rs). Why the client downloads them rather than the
-# engine: the engine's HTTP client is a raw socket with **no TLS** (both
-# idletoken_http.h and weights.c say so), and by design it only speaks on the
-# LAN, whereas huggingface.co and its mirrors are HTTPS. So the choice was
-# either to add an entire TLS stack to the engine, or to use the Rust ecosystem
-# the client already has.
-#
-# rustls rather than native-tls: no OpenSSL dependency on Windows, one variable
-# fewer in cross-compilation and packaging (bundle size is a hard constraint, see
-# principle 10). blocking rather than async: the download logic is a straight
-# line, and putting it in spawn_blocking reads better than spreading async
-# through it (clear code beats peak performance).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 
-# AppKit's native full-screen transition is asynchronous. Hiding the window
-# before NSWindowDidExitFullScreenNotification leaves its dedicated macOS
-# Space black, so the shell waits for that notification before close-to-tray.
-# These crates are already in Tauri's macOS dependency graph; declaring the
-# narrow surface here lets us use the typed notification API directly.
-[target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6"
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSNotification", "NSOperation", "NSString", "block2"] }
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
-# by default Tauri runs in production mode; `tauri dev` toggles custom-protocol
 custom-protocol = ["tauri/custom-protocol"]
-# Honour IDLETOKEN_UPDATE_URL / IDLETOKEN_UPDATE_PUBKEY in an optimized build
-# (update.rs). Debug builds honour them anyway; this exists only for a release
-# build the acceptance gate drives against a feed it signed itself. NEVER
-# enable it for a build that ships: it makes the update trust root replaceable
-# by anyone who can set the process environment. See update.rs A-P0-1.

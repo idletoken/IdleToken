@@ -9,17 +9,22 @@
 // and then never ends: nested lists, fences containing backticks, tables,
 // links, escaping. And a hand-rolled renderer that reaches for
 // dangerouslySetInnerHTML turns model output into an XSS vector in a desktop
-// app that also holds the user's platform token. react-markdown builds a React
+// app that also holds the user's local settings. react-markdown builds a React
 // tree and never touches innerHTML, so untrusted text stays text — raw HTML in
 // the reply is inert by default because we do not enable rehype-raw.
 //
-// Streaming: this re-parses on every delta. At LAN token rates that is far
-// below the cost of the token itself, and it is what makes a table or a fence
-// resolve as it arrives rather than snapping into place at the end.
+// StreamingMarkdown keeps the changing tail out of the full GFM parser.
+// Once settled the whole reply is parsed together, including references and
+// lists that span multiple blocks.
 import { memo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { copyText } from "./copyText";
 import { useI18n } from "./i18n";
+
+// Text-only hosts can remove the browser launcher and image renderer at build time.
+declare const __TEXT_ONLY_CHAT__: boolean;
+const textOnly = typeof __TEXT_ONLY_CHAT__ !== "undefined" && __TEXT_ONLY_CHAT__;
 
 function CodeBlock(props: { text: string; lang: string }) {
   const { t } = useI18n();
@@ -31,7 +36,7 @@ function CodeBlock(props: { text: string; lang: string }) {
         <button
           className="md-code__copy"
           onClick={() => {
-            void navigator.clipboard.writeText(props.text).then(
+            void copyText(props.text).then(
               () => { setCopied(true); setTimeout(() => setCopied(false), 1400); },
               () => {},   // clipboard denied: stay silent rather than claim success
             );
@@ -72,11 +77,12 @@ const Markdown = memo(function Markdown(props: { text: string }) {
           // a model-authored href that replaced the window would strand the
           // user in a page with no way back to the client.
           a({ href, children }) {
+            if (textOnly) return <span>{children}</span>;
             return (
               <a href={href} target="_blank" rel="noreferrer noopener"
                  onClick={(e) => {
                    e.preventDefault();
-                   if (!href) return;
+                   if (!href || !/^https?:\/\//i.test(href)) return;
                    void import("@tauri-apps/plugin-shell")
                      .then((m) => m.open(href))
                      .catch(() => window.open(href, "_blank", "noopener"));
@@ -100,6 +106,7 @@ const Markdown = memo(function Markdown(props: { text: string }) {
           // of leaving a silently broken image icon. `data:` images — the ones
           // that arrive inside the reply and need no network — still render.
           img({ src, alt }) {
+            if (textOnly) return <span>{alt || ""}</span>;
             const inline = typeof src === "string" && src.startsWith("data:");
             if (inline) return <img src={src} alt={alt ?? ""} className="md-img" />;
             return (
@@ -115,6 +122,42 @@ const Markdown = memo(function Markdown(props: { text: string }) {
       </ReactMarkdown>
     </div>
   );
+});
+
+/** Only split for display during generation. Completed blocks are memoised.
+ *  Keep blank lines inside fenced code, including partially received fences.
+ *  The mutable tail stays React text, so it cannot load links, HTML or images. */
+export const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { text: string }) {
+  const blocks = [];
+  let start = 0;
+  let fence: { marker: string; lang: string } | undefined;
+  const finish = (end: number) => {
+    const block = text.slice(start, end);
+    if (block.trim()) blocks.push(<Markdown key={start} text={block} />);
+    start = end;
+  };
+  for (const line of text.matchAll(/^ {0,3}(`{3,}|~{3,})([^\n]*)\n|^[ \t]*\n/gm)) {
+    const pos = line.index!;
+    const end = pos + line[0].length;
+    const [, marker, info] = line;
+    if (fence) {
+      if (marker?.startsWith(fence.marker) && !info.trim()) {
+        blocks.push(<CodeBlock key={start} lang={fence.lang} text={text.slice(start, pos).replace(/\r?\n$/, "")} />);
+        start = end;
+        fence = undefined;
+      }
+    } else if (marker) {
+      finish(pos);
+      fence = { marker, lang: info.trim().split(/\s+/, 1)[0] };
+      start = end;
+    } else {
+      finish(end);
+    }
+  }
+  const tail = text.slice(start);
+  if (fence) blocks.push(<CodeBlock key={start} lang={fence.lang} text={tail} />);
+  else if (tail) blocks.push(<div key={start} className="chat-msg__text">{tail}</div>);
+  return <div className="md-stream">{blocks}</div>;
 });
 
 export default Markdown;
